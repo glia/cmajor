@@ -1913,8 +1913,22 @@ struct Patch::Build
         return renderer->errors;
     }
 
+    /// JIT builds are serialised per process: a host with several patches
+    /// (a DAW with a few plug-in instances) that rebuilds two of them at the
+    /// same moment otherwise races LLVM's shared target setup and aborts
+    /// with "Added modules have incompatible data layouts". Builds of
+    /// different patches never share anything else, so one at a time costs
+    /// only the time the second would have spent competing for the CPU.
+    static std::mutex& getProcessWideBuildLock()
+    {
+        static std::mutex lock;
+        return lock;
+    }
+
     Engine build (const std::function<void()>& checkForStopSignal)
     {
+        std::scoped_lock buildLock (getProcessWideBuildLock());
+
         CMAJ_ASSERT (patch.createEngine);
         auto engine = patch.createEngine();
         CMAJ_ASSERT (engine);

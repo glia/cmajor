@@ -382,6 +382,34 @@ static void runHotSwapContinuityTests (choc::test::TestProgress& progress)
     }
 
     {
+        CHOC_TEST (TwoPatchesCanRebuildAtTheSameMoment)
+
+        // A DAW with several instances rebuilds them at once (e.g. a project
+        // restore). Builds are serialised per process, so two patches built
+        // from two threads at the same instant both come out playable.
+        Patch a, b;
+        initTestPatch (a);
+        initTestPatch (b);
+        std::atomic<int> failures { 0 };
+
+        auto buildMany = [&] (Patch& patch, float level)
+        {
+            for (int i = 0; i < 6; ++i)
+                if (! loadConstant (patch, level))
+                    ++failures;
+        };
+
+        std::thread ta ([&] { buildMany (a, 1.0f); });
+        std::thread tb ([&] { buildMany (b, 0.5f); });
+        ta.join();
+        tb.join();
+
+        CHOC_EXPECT_EQ (failures.load(), 0);
+        CHOC_EXPECT_TRUE (a.isPlayable());
+        CHOC_EXPECT_TRUE (b.isPlayable());
+    }
+
+    {
         CHOC_TEST (CrossfadeBlendsOldIntoNewOverTheConfiguredFrames)
 
         Patch patch;
