@@ -44,6 +44,8 @@
 #include "llvm/ExecutionEngine/RTDyldMemoryManager.h"
 #include "llvm/ExecutionEngine/SectionMemoryManager.h"
 #include "llvm/Support/Process.h"
+#include "llvm/TargetParser/Host.h"
+#include "llvm/TargetParser/Triple.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
@@ -319,6 +321,15 @@ struct LLVMEngine
     EngineBase<LLVMEngine>& engine;
 
     static std::string getEngineVersion()   { return "llvm1"; }
+
+    /// `arch-vendor-os` of the process the JIT runs in (no OS version, so a
+    /// system update does not discard the cache). See EngineBase::getCacheKey.
+    static std::string getCacheTargetDescription()
+    {
+        const ::llvm::Triple triple { ::llvm::sys::getProcessTriple() };
+        return triple.getArchName().str() + "-" + triple.getVendorName().str() + "-"
+                 + std::string (::llvm::Triple::getOSTypeName (triple.getOS()));
+    }
 
     static constexpr bool canUseForwardBranches = true;
     static constexpr bool usesDynamicRateAndSessionID = false;

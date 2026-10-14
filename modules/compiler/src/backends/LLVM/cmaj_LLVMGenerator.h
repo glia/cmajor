@@ -108,6 +108,15 @@ struct LLVMCodeGenerator
 
         if (auto result = ::llvm::parseBitcodeFile (buffer->getMemBufferRef(), *context))
         {
+            // Bitcode from a cache shared with another architecture (a
+            // universal binary's other slice) carries that target's data
+            // layout; adding it to this JIT would abort, so treat it as a miss.
+            if (auto nativeMachine = getNativeTargetMachine())
+            {
+                if (result.get()->getDataLayoutStr() != nativeMachine->createDataLayout().getStringRepresentation())
+                    return false;
+            }
+
             targetModule = std::move (result.get());
             dumpDebugPrintout ("From bitcode", true);
             return true;

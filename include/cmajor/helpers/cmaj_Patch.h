@@ -22,6 +22,9 @@
 #include "cmaj_AudioMIDIPerformer.h"
 
 #include <mutex>
+#include <atomic>
+#include <cmath>
+#include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
 #include <chrono>
@@ -83,6 +86,27 @@ struct Patch
 
     /// Unloads any currently loaded patch
     void unload();
+
+    /// Sets the length of the crossfade from the outgoing program to the
+    /// incoming one when a rebuild hot-swaps the renderer while audio is
+    /// running. 0 (the default) swaps instantly. The fade is linear: the two
+    /// programs are usually rendering the same material (a live-coding edit
+    /// leaves most of the graph unchanged), and a linear blend of correlated
+    /// signals holds its level where an equal-power one would bump by 3 dB.
+    /// During the fade both programs are rendered, so a host should keep this
+    /// short (a few tens of ms).
+    void setHotSwapCrossfadeFrames (uint32_t numFrames);
+    uint32_t getHotSwapCrossfadeFrames() const      { return crossfadeFrames; }
+
+    /// True while an outgoing renderer is still being mixed into the output
+    /// after a hot swap.
+    bool isCrossfading() const                      { return crossfadeActive.load (std::memory_order_acquire); }
+
+    /// Frees an outgoing renderer whose crossfade has finished. This happens
+    /// automatically on the next swap and on unload(); a host may call it from
+    /// a message-thread timer to release the memory sooner. Never call it from
+    /// the audio thread.
+    void releaseRetiredRenderer();
 
     /// Checks whether a patch has been selected
     bool isLoaded() const                               { return renderer != nullptr; }
@@ -364,6 +388,23 @@ private:
     bool scanFilesForChanges = false;
     std::shared_ptr<PatchRenderer> renderer;
     PlaybackParams currentPlaybackParams;
+
+    /// Guards the handover of `renderer` and `outgoingRenderer` between the
+    /// thread that processes audio and the thread that installs a new build.
+    /// A process call holds it for the whole block; a swap holds it for a
+    /// pointer exchange, so the audio thread never observes a half-installed
+    /// renderer and a renderer is never destroyed while a block is using it.
+    /// Recursive so that a send from inside a process callback cannot deadlock.
+    mutable std::recursive_mutex rendererSwapLock;
+    /// The renderer captured by beginChunkedProcess() for the current block.
+    PatchRenderer* processingRenderer = nullptr;
+    /// After a hot swap with a crossfade configured: the program being faded out.
+    std::shared_ptr<PatchRenderer> outgoingRenderer;
+    std::atomic<bool> crossfadeActive { false };
+    uint32_t crossfadeFrames = 0, crossfadeFramesRemaining = 0;
+    /// Scratch for the two programs' output during a crossfade (allocated off
+    /// the audio thread when the swap is installed).
+    choc::buffer::ChannelArrayBuffer<float> crossfadeOutgoing, crossfadeIncoming;
     std::string hostDescription;
     std::unordered_map<std::string, CustomAudioSourcePtr> customAudioInputSources;
     std::unique_ptr<PatchFileChangeChecker> fileChangeChecker;
@@ -386,6 +427,12 @@ private:
 
     void sendPatchChange();
     void setNewRenderer (std::shared_ptr<PatchRenderer>);
+    void installRenderer (std::shared_ptr<PatchRenderer> newRenderer, bool crossfade);
+    /// Renders the outgoing program into scratch, the incoming one via
+    /// `renderIncoming (outputView)`, and writes the blend into the block.
+    template <typename RenderIncoming>
+    void processCrossfadeChunk (PatchRenderer& incoming, const choc::audio::AudioMIDIBlockDispatcher::Block& block,
+                                bool replaceOutput, RenderIncoming&& renderIncoming);
     void applyRealtimeOutputEventHandlers (PatchRenderer&);
     void sendOutputEventToViews (uint64_t frame, std::string_view endpointID, const choc::value::ValueView&);
     PatchView* findViewForID (uint16_t) const;
@@ -1866,8 +1913,22 @@ struct Patch::Build
         return renderer->errors;
     }
 
+    /// JIT builds are serialised per process: a host with several patches
+    /// (a DAW with a few plug-in instances) that rebuilds two of them at the
+    /// same moment otherwise races LLVM's shared target setup and aborts
+    /// with "Added modules have incompatible data layouts". Builds of
+    /// different patches never share anything else, so one at a time costs
+    /// only the time the second would have spent competing for the CPU.
+    static std::mutex& getProcessWideBuildLock()
+    {
+        static std::mutex lock;
+        return lock;
+    }
+
     Engine build (const std::function<void()>& checkForStopSignal)
     {
+        std::scoped_lock buildLock (getProcessWideBuildLock());
+
         CMAJ_ASSERT (patch.createEngine);
         auto engine = patch.createEngine();
         CMAJ_ASSERT (engine);
@@ -2160,10 +2221,79 @@ inline void Patch::unload()
         if (stopPlayback)
             stopPlayback();
 
-        renderer.reset();
+        installRenderer ({}, false);
         sendPatchChange();
         setStatus ({});
         customAudioInputSources.clear();
+    }
+
+    releaseRetiredRenderer();
+}
+
+inline void Patch::setHotSwapCrossfadeFrames (uint32_t numFrames)
+{
+    crossfadeFrames = numFrames;
+}
+
+inline void Patch::installRenderer (std::shared_ptr<PatchRenderer> newRenderer, bool crossfade)
+{
+    // Anything retired earlier is freed first, outside the lock.
+    releaseRetiredRenderer();
+
+    const bool fade = crossfade && crossfadeFrames > 0
+                        && renderer != nullptr && renderer->isPlayable()
+                        && newRenderer != nullptr && newRenderer->isPlayable()
+                        && currentPlaybackParams.blockSize > 0;
+
+    if (fade)
+    {
+        // Allocate the scratch here, off the audio thread.
+        choc::buffer::Size size { currentPlaybackParams.numOutputChannels, currentPlaybackParams.blockSize };
+
+        if (crossfadeOutgoing.getSize() != size)
+        {
+            crossfadeOutgoing.resize (size);
+            crossfadeIncoming.resize (size);
+        }
+    }
+
+    std::shared_ptr<PatchRenderer> retired, retiredOutgoing;
+
+    {
+        std::scoped_lock lock (rendererSwapLock);
+        auto old = std::move (renderer);
+        renderer = std::move (newRenderer);
+
+        // A fade still running is cut short either way: its program is dropped.
+        retiredOutgoing = std::move (outgoingRenderer);
+
+        if (fade)
+        {
+            outgoingRenderer = std::move (old);
+            crossfadeFramesRemaining = crossfadeFrames;
+            crossfadeActive.store (true, std::memory_order_release);
+        }
+        else
+        {
+            retired = std::move (old);
+            crossfadeFramesRemaining = 0;
+            crossfadeActive.store (false, std::memory_order_release);
+        }
+    }
+
+    // The retired renderers are destroyed here, outside the lock, so the
+    // audio thread is never blocked on a performer teardown.
+}
+
+inline void Patch::releaseRetiredRenderer()
+{
+    std::shared_ptr<PatchRenderer> toFree;
+
+    {
+        std::scoped_lock lock (rendererSwapLock);
+
+        if (! crossfadeActive.load (std::memory_order_acquire))
+            toFree = std::move (outgoingRenderer);
     }
 }
 
@@ -2337,7 +2467,11 @@ inline std::string Patch::getManifestFile() const
     return {};
 }
 
-inline bool Patch::isPlayable() const                       { return renderer != nullptr && renderer->isPlayable(); }
+inline bool Patch::isPlayable() const
+{
+    std::scoped_lock lock (rendererSwapLock);
+    return renderer != nullptr && renderer->isPlayable();
+}
 inline std::string Patch::getDescription() const            { return renderer != nullptr ? renderer->manifest.description : std::string(); }
 inline std::string Patch::getManufacturer() const           { return renderer != nullptr ? renderer->manifest.manufacturer : std::string(); }
 inline std::string Patch::getVersion() const                { return renderer != nullptr ? renderer->manifest.version : std::string(); }
@@ -2404,6 +2538,8 @@ inline void Patch::addMIDIMessage (int frameIndex, const void* data, uint32_t le
         midiMessages.push_back ({ {}, {}, message });
         midiMessageTimes.push_back (frameIndex);
 
+        std::scoped_lock lock (rendererSwapLock);
+
         if (renderer != nullptr)
             renderer->processMIDIMessage (message);
     }
@@ -2413,10 +2549,38 @@ inline void Patch::process (float* const* audioChannels, uint32_t numFrames,
                             const choc::audio::AudioMIDIBlockDispatcher::HandleMIDIMessageFn& handleMIDIOut)
 {
     beginChunkedProcess();
-    renderer->getPerformer().processWithTimeStampedMIDI (choc::buffer::createChannelArrayView (audioChannels, currentPlaybackParams.numInputChannels, numFrames),
-                                                         choc::buffer::createChannelArrayView (audioChannels, currentPlaybackParams.numOutputChannels, numFrames),
+
+    if (auto* r = processingRenderer)
+    {
+        auto input  = choc::buffer::createChannelArrayView (audioChannels, currentPlaybackParams.numInputChannels, numFrames);
+        auto output = choc::buffer::createChannelArrayView (audioChannels, currentPlaybackParams.numOutputChannels, numFrames);
+
+        if (outgoingRenderer != nullptr && crossfadeFramesRemaining > 0)
+        {
+            // Both programs render into scratch (the input may alias the output),
+            // and the blend is written back afterwards. MIDI reaches only the
+            // incoming program.
+            choc::audio::AudioMIDIBlockDispatcher::Block block { input, output, {}, handleMIDIOut };
+            processCrossfadeChunk (*r, block, true, [&] (choc::buffer::ChannelArrayView<float> dest)
+            {
+                r->getPerformer().processWithTimeStampedMIDI (input, dest,
+                                                             midiMessages.data(), midiMessageTimes.data(), static_cast<uint32_t> (midiMessages.size()),
+                                                             handleMIDIOut, true);
+            });
+        }
+        else
+        {
+            r->getPerformer().processWithTimeStampedMIDI (input, output,
                                                          midiMessages.data(), midiMessageTimes.data(), static_cast<uint32_t> (midiMessages.size()),
                                                          handleMIDIOut, true);
+        }
+    }
+    else
+    {
+        for (uint32_t c = 0; c < currentPlaybackParams.numOutputChannels; ++c)
+            std::fill_n (audioChannels[c], numFrames, 0.0f);
+    }
+
     midiMessages.clear();
     midiMessageSpace.clear();
     midiMessageTimes.clear();
@@ -2432,21 +2596,105 @@ inline void Patch::process (const choc::audio::AudioMIDIBlockDispatcher::Block& 
 
 inline void Patch::beginChunkedProcess()
 {
+    // Held until endChunkedProcess(): a swap cannot happen mid-block, and the
+    // renderer this block uses is captured once.
+    rendererSwapLock.lock();
+    processingRenderer = renderer.get();
     clientEventQueue->startOfProcessCallback();
-    renderer->beginProcessBlock();
+
+    if (processingRenderer != nullptr)
+        processingRenderer->beginProcessBlock();
 }
 
 inline void Patch::processChunk (const choc::audio::AudioMIDIBlockDispatcher::Block& block, bool replaceOutput)
 {
-    renderer->getPerformer().process (block, replaceOutput);
+    auto* r = processingRenderer;
+
+    if (r == nullptr)
+    {
+        if (replaceOutput)
+            block.audioOutput.clear();
+
+        return;
+    }
+
+    if (outgoingRenderer != nullptr && crossfadeFramesRemaining > 0)
+        processCrossfadeChunk (*r, block, replaceOutput, [&] (choc::buffer::ChannelArrayView<float> dest)
+        {
+            r->getPerformer().process ({ block.audioInput, dest, block.midiMessages, block.onMidiOutputMessage }, true);
+        });
+    else
+        r->getPerformer().process (block, replaceOutput);
+
     clientEventQueue->postProcessChunk (block);
-    renderer->processMIDIBlock (block);
+    r->processMIDIBlock (block);
 }
 
 inline void Patch::endChunkedProcess()
 {
     clientEventQueue->endOfProcessCallback();
-    renderer->endProcessBlock();
+
+    if (processingRenderer != nullptr)
+        processingRenderer->endProcessBlock();
+
+    processingRenderer = nullptr;
+    rendererSwapLock.unlock();
+}
+
+template <typename RenderIncoming>
+inline void Patch::processCrossfadeChunk (PatchRenderer& incoming, const choc::audio::AudioMIDIBlockDispatcher::Block& block,
+                                          bool replaceOutput, RenderIncoming&& renderIncoming)
+{
+    const auto numFrames = block.audioOutput.getNumFrames();
+    const auto numChannels = block.audioOutput.getNumChannels();
+    auto& outgoing = *outgoingRenderer;
+
+    const bool scratchFits = numFrames <= crossfadeOutgoing.getNumFrames()
+                              && numChannels <= crossfadeOutgoing.getNumChannels();
+
+    if (! scratchFits)
+    {
+        // A block larger than the one the host declared: finish the fade now.
+        crossfadeFramesRemaining = 0;
+        crossfadeActive.store (false, std::memory_order_release);
+        incoming.getPerformer().process (block, replaceOutput);
+        return;
+    }
+
+    auto outgoingView = crossfadeOutgoing.getView().getSection ({ 0, numChannels }, { 0, numFrames });
+    auto incomingView = crossfadeIncoming.getView().getSection ({ 0, numChannels }, { 0, numFrames });
+
+    // The outgoing program hears the input but no new MIDI or events; the
+    // incoming one gets everything.
+    outgoing.beginProcessBlock();
+    outgoing.getPerformer().process ({ block.audioInput, outgoingView, {}, block.onMidiOutputMessage }, true);
+    outgoing.endProcessBlock();
+
+    renderIncoming (incomingView);
+
+    const auto total = static_cast<float> (crossfadeFrames);
+    const auto done = crossfadeFrames - crossfadeFramesRemaining;
+
+    for (uint32_t i = 0; i < numFrames; ++i)
+    {
+        // Frame k of the fade sits at (k + 1) / total, so the last fade frame
+        // is entirely the incoming program and the first is already moving.
+        const auto position = std::min<uint32_t> (done + i + 1, crossfadeFrames);
+        const float gainIn = total > 0 ? static_cast<float> (position) / total : 1.0f;
+        const float gainOut = 1.0f - gainIn;
+
+        for (uint32_t c = 0; c < numChannels; ++c)
+        {
+            const float mixed = outgoingView.getSample (c, i) * gainOut + incomingView.getSample (c, i) * gainIn;
+            auto& dest = block.audioOutput.getSample (c, i);
+            dest = replaceOutput ? mixed : dest + mixed;
+        }
+    }
+
+    crossfadeFramesRemaining -= std::min (numFrames, crossfadeFramesRemaining);
+
+    if (crossfadeFramesRemaining == 0)
+        crossfadeActive.store (false, std::memory_order_release);
 }
 
 inline void Patch::failedToPushToPatch()
@@ -2457,22 +2705,34 @@ inline void Patch::failedToPushToPatch()
 
 inline void Patch::sendTimeSig (int numerator, int denominator, uint32_t timeoutMilliseconds)
 {
-    renderer->sendTimeSig (numerator, denominator, timeoutMilliseconds);
+    std::scoped_lock lock (rendererSwapLock);
+
+    if (renderer != nullptr)
+        renderer->sendTimeSig (numerator, denominator, timeoutMilliseconds);
 }
 
 inline void Patch::sendBPM (float bpm, uint32_t timeoutMilliseconds)
 {
-    renderer->sendBPM (bpm, timeoutMilliseconds);
+    std::scoped_lock lock (rendererSwapLock);
+
+    if (renderer != nullptr)
+        renderer->sendBPM (bpm, timeoutMilliseconds);
 }
 
 inline void Patch::sendTransportState (bool isRecording, bool isPlaying, bool isLooping, uint32_t timeoutMilliseconds)
 {
-    renderer->sendTransportState (isRecording, isPlaying, isLooping, timeoutMilliseconds);
+    std::scoped_lock lock (rendererSwapLock);
+
+    if (renderer != nullptr)
+        renderer->sendTransportState (isRecording, isPlaying, isLooping, timeoutMilliseconds);
 }
 
 inline void Patch::sendPosition (int64_t currentFrame, double ppq, double ppqBar, uint32_t timeoutMilliseconds)
 {
-    renderer->sendPosition (currentFrame, ppq, ppqBar, timeoutMilliseconds);
+    std::scoped_lock lock (rendererSwapLock);
+
+    if (renderer != nullptr)
+        renderer->sendPosition (currentFrame, ppq, ppqBar, timeoutMilliseconds);
 }
 
 inline void Patch::sendMessageToView (PatchView& view, std::string_view type, const choc::value::ValueView& message) const
@@ -2700,9 +2960,10 @@ inline void Patch::setNewRenderer (std::shared_ptr<PatchRenderer> newRenderer)
 
     if (renderer != nullptr && newRenderer != nullptr && newRenderer->isPlayable())
     {
-        // Hot swap: old renderer keeps processing audio while we prepare the
-        // new one, then we swap atomically under the process lock so there
-        // is zero gap in audio output.
+        // Hot swap: the old renderer keeps processing audio while the new one
+        // is prepared, then the pointers are exchanged under the swap lock
+        // (which a process call holds for its whole block), so there is no
+        // gap in the output and no block ever sees a half-installed renderer.
         clientEventQueue->prepare (newRenderer->sampleRate);
         newRenderer->startPatchWorker();
 
@@ -2719,16 +2980,7 @@ inline void Patch::setNewRenderer (std::shared_ptr<PatchRenderer> newRenderer)
             }
         }
 
-        {
-            // Acquire the old renderer's process lock so no audio callback
-            // is mid-flight, then swap the renderer pointer.
-            renderer->beginProcessBlock();
-            auto oldRenderer = std::move (renderer);
-            renderer = std::move (newRenderer);
-            oldRenderer->endProcessBlock();
-            // oldRenderer is destroyed here, outside the lock
-        }
-
+        installRenderer (std::move (newRenderer), crossfadeFrames > 0);
         sendPatchChange();
 
         if (handleInfiniteLoop)
@@ -2751,12 +3003,12 @@ inline void Patch::setNewRenderer (std::shared_ptr<PatchRenderer> newRenderer)
         if (stopPlayback)
             stopPlayback();
 
-        renderer.reset();
+        installRenderer ({}, false);
         sendPatchChange();
 
         if (newRenderer != nullptr)
         {
-            renderer = std::move (newRenderer);
+            installRenderer (std::move (newRenderer), false);
             sendPatchChange();
 
             if (isPlayable())
@@ -2828,6 +3080,8 @@ inline void Patch::sendOutputEventToViews (uint64_t frame, std::string_view endp
 inline bool Patch::sendEventOrValueToPatch (const EndpointID& endpointID, const choc::value::ValueView& value,
                                             int32_t rampFrames, uint32_t timeoutMilliseconds)
 {
+    std::scoped_lock lock (rendererSwapLock);
+
     if (renderer == nullptr)
         return false;
 
@@ -2840,6 +3094,8 @@ inline bool Patch::sendEventOrValueToPatch (const EndpointID& endpointID, const 
 
 inline bool Patch::sendMIDIInputEvent (const EndpointID& endpointID, choc::midi::ShortMessage message, uint32_t timeoutMilliseconds)
 {
+    std::scoped_lock lock (rendererSwapLock);
+
     if (renderer == nullptr)
         return false;
 

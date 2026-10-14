@@ -298,6 +298,327 @@ static constexpr const char* passThroughPatchSource = R"(
 
 //==============================================================================
 //==============================================================================
+/// A rebuild while audio is running must never leave the host with a gap, and
+/// must keep the processing thread safe while the renderer is replaced from
+/// another thread (work/performance/graph-change-performance).
+static void runHotSwapContinuityTests (choc::test::TestProgress& progress)
+{
+    CHOC_CATEGORY (PatchUtilities);
+
+    /// Writes a constant level to its output, so a block is unambiguous.
+    const auto constantSource = [] (float level)
+    {
+        return choc::text::replace (R"(
+            processor Test [[ main ]]
+            {
+                output stream float32 out;
+                void main() { loop { out <- LEVELf; advance(); } }
+            }
+        )", "LEVEL", choc::text::floatToString (level));
+    };
+
+    const auto loadConstant = [&] (Patch& patch, float level)
+    {
+        return loadTestPatch (patch, createBasicManifest(), constantSource (level), 4, 4, 0, 1);
+    };
+
+    {
+        CHOC_TEST (ProcessingKeepsFlowingWhileAnotherThreadRebuilds)
+
+        // The host's audio thread calls process() continuously; the message
+        // thread rebuilds the program several times with a different level.
+        // Every block must be entirely one program's output: never silence,
+        // never a mix of the two (no crossfade is configured here).
+        Patch patch;
+        initTestPatch (patch);
+
+        if (! loadConstant (patch, 1.0f))
+        {
+            CHOC_FAIL ("Failed to load patch");
+            return;
+        }
+
+        std::atomic<bool> stop { false };
+        std::atomic<int> blocks { 0 }, badBlocks { 0 };
+
+        std::thread audioThread ([&]
+        {
+            std::array<float, 4> buffer {};
+            std::array<float*, 1> buffers { { buffer.data() } };
+
+            while (! stop)
+            {
+                buffer.fill (-1.0f);
+                patch.process (buffers.data(), 4, [] (auto&&...) {});
+                ++blocks;
+
+                const float first = buffer[0];
+                const bool knownLevel = std::abs (first - 1.0f) < 0.0001f || std::abs (first - 0.5f) < 0.0001f;
+                bool uniform = true;
+
+                for (auto v : buffer)
+                    if (std::abs (v - first) > 0.0001f)
+                        uniform = false;
+
+                if (! knownLevel || ! uniform)
+                    ++badBlocks;
+            }
+        });
+
+        for (int i = 0; i < 20; ++i)
+        {
+            if (! loadConstant (patch, (i & 1) ? 1.0f : 0.5f))
+            {
+                CHOC_FAIL ("Rebuild failed");
+                break;
+            }
+        }
+
+        stop = true;
+        audioThread.join();
+
+        CHOC_EXPECT_TRUE (blocks > 0);
+        CHOC_EXPECT_EQ (badBlocks.load(), 0);
+    }
+
+    {
+        CHOC_TEST (JITCacheKeyNamesTheTargetItWasBuiltFor)
+
+        // A universal binary shares one on-disk JIT cache between its x86_64
+        // and arm64 slices (a Rosetta host and a native one on the same
+        // machine). The cached bitcode carries its target's data layout, so
+        // an entry written by one slice must never be a hit for the other:
+        // the key has to name the target.
+        struct RecordingCache final  : public choc::com::ObjectWithAtomicRefCount<CacheDatabaseInterface, RecordingCache>
+        {
+            void store (const char* key, const void*, uint64_t) override   { keys.push_back (key); }
+            uint64_t reload (const char*, void*, uint64_t) override        { return 0; }
+            std::vector<std::string> keys;
+        };
+
+        auto cache = choc::com::create<RecordingCache>();
+        Patch patch;
+        initTestPatch (patch);
+        patch.cache = CacheDatabaseInterface::Ptr (cache);
+
+        if (! loadConstant (patch, 1.0f))
+        {
+            CHOC_FAIL ("Failed to load patch");
+            return;
+        }
+
+        CHOC_EXPECT_EQ (cache->keys.size(), (size_t) 1);
+
+        if (! cache->keys.empty())
+        {
+            const auto& key = cache->keys.front();
+           #if defined (__aarch64__) || defined (__arm64__)
+            const std::string arch = "arm64";
+           #elif defined (__x86_64__) || defined (_M_X64)
+            const std::string arch = "x86_64";
+           #else
+            const std::string arch = "-";
+           #endif
+            CHOC_EXPECT_TRUE (key.find (arch) != std::string::npos);
+        }
+    }
+
+    {
+        CHOC_TEST (TwoPatchesCanRebuildAtTheSameMoment)
+
+        // A DAW with several instances rebuilds them at once (e.g. a project
+        // restore). Builds are serialised per process, so two patches built
+        // from two threads at the same instant both come out playable.
+        Patch a, b;
+        initTestPatch (a);
+        initTestPatch (b);
+        std::atomic<int> failures { 0 };
+
+        auto buildMany = [&] (Patch& patch, float level)
+        {
+            for (int i = 0; i < 6; ++i)
+                if (! loadConstant (patch, level))
+                    ++failures;
+        };
+
+        std::thread ta ([&] { buildMany (a, 1.0f); });
+        std::thread tb ([&] { buildMany (b, 0.5f); });
+        ta.join();
+        tb.join();
+
+        CHOC_EXPECT_EQ (failures.load(), 0);
+        CHOC_EXPECT_TRUE (a.isPlayable());
+        CHOC_EXPECT_TRUE (b.isPlayable());
+    }
+
+    {
+        CHOC_TEST (CrossfadeBlendsOldIntoNewOverTheConfiguredFrames)
+
+        Patch patch;
+        initTestPatch (patch);
+        patch.setHotSwapCrossfadeFrames (8);
+
+        if (! loadConstant (patch, 1.0f))
+        {
+            CHOC_FAIL ("Failed to load patch");
+            return;
+        }
+
+        std::array<float, 4> buffer {};
+        std::array<float*, 1> buffers { { buffer.data() } };
+        patch.process (buffers.data(), 4, [] (auto&&...) {});
+        CHOC_EXPECT_NEAR (buffer[3], 1.0f, 0.0001f);
+
+        // Swap to a program that outputs zero: the output must ramp 1 -> 0
+        // over 8 frames (two blocks), monotonically, then stay at 0.
+        CHOC_EXPECT_TRUE (loadConstant (patch, 0.0f));
+        CHOC_EXPECT_TRUE (patch.isCrossfading());
+
+        std::vector<float> ramp;
+
+        for (int block = 0; block < 2; ++block)
+        {
+            patch.process (buffers.data(), 4, [] (auto&&...) {});
+            ramp.insert (ramp.end(), buffer.begin(), buffer.end());
+        }
+
+        CHOC_EXPECT_EQ (ramp.size(), (size_t) 8);
+        CHOC_EXPECT_TRUE (ramp.front() < 1.0f);
+        CHOC_EXPECT_TRUE (ramp.front() > 0.8f);
+        CHOC_EXPECT_NEAR (ramp.back(), 0.0f, 0.05f);
+
+        for (size_t i = 1; i < ramp.size(); ++i)
+            CHOC_EXPECT_TRUE (ramp[i] <= ramp[i - 1] + 0.0001f);
+
+        CHOC_EXPECT_FALSE (patch.isCrossfading());
+
+        patch.process (buffers.data(), 4, [] (auto&&...) {});
+        CHOC_EXPECT_NEAR (buffer[0], 0.0f, 0.0001f);
+        CHOC_EXPECT_NEAR (buffer[3], 0.0f, 0.0001f);
+    }
+
+    {
+        CHOC_TEST (CrossfadeIsLinearSoAMatchingProgramHoldsItsLevel)
+
+        // Swapping between two programs with the same output must neither dip
+        // nor bump: a linear blend of x with x is exactly x.
+        Patch patch;
+        initTestPatch (patch);
+        patch.setHotSwapCrossfadeFrames (16);
+
+        if (! loadConstant (patch, 1.0f))
+        {
+            CHOC_FAIL ("Failed to load patch");
+            return;
+        }
+
+        std::array<float, 4> buffer {};
+        std::array<float*, 1> buffers { { buffer.data() } };
+        patch.process (buffers.data(), 4, [] (auto&&...) {});
+
+        CHOC_EXPECT_TRUE (loadConstant (patch, 1.0f));
+
+        for (int block = 0; block < 6; ++block)
+        {
+            patch.process (buffers.data(), 4, [] (auto&&...) {});
+
+            for (auto v : buffer)
+                CHOC_EXPECT_NEAR (v, 1.0f, 0.001f);
+        }
+    }
+
+    {
+        CHOC_TEST (EventsDuringACrossfadeReachOnlyTheIncomingProgram)
+
+        Patch patch;
+        initTestPatch (patch);
+        patch.setHotSwapCrossfadeFrames (8);
+
+        if (! loadTestPatch (patch, createBasicManifest(), gainPatchSource, 4, 4, 1, 1))
+        {
+            CHOC_FAIL ("Failed to load patch");
+            return;
+        }
+
+        std::array<float, 4> buffer { 1.0f, 1.0f, 1.0f, 1.0f };
+        std::array<float*, 1> buffers { { buffer.data() } };
+        patch.process (buffers.data(), 4, [] (auto&&...) {});
+
+        CHOC_EXPECT_TRUE (loadTestPatch (patch, createBasicManifest(), gainPatchSource, 4, 4, 1, 1));
+        CHOC_EXPECT_TRUE (patch.isCrossfading());
+
+        // A gain change sent mid-fade lands on the incoming program...
+        auto gain = patch.findParameter (EndpointID::create (std::string_view ("gain")));
+        CHOC_EXPECT_TRUE (gain != nullptr);
+        if (gain) CHOC_EXPECT_TRUE (gain->setValue (0.5f, true, -1, 0));
+
+        for (int block = 0; block < 4; ++block)
+        {
+            buffer.fill (1.0f);
+            patch.process (buffers.data(), 4, [] (auto&&...) {});
+        }
+
+        // ...and once the fade is over, only that program is heard.
+        CHOC_EXPECT_FALSE (patch.isCrossfading());
+        CHOC_EXPECT_NEAR (buffer[3], 0.5f, 0.0001f);
+    }
+
+    {
+        CHOC_TEST (FailedRebuildDoesNotStartACrossfade)
+
+        Patch patch;
+        initTestPatch (patch);
+        patch.setHotSwapCrossfadeFrames (8);
+
+        if (! loadConstant (patch, 1.0f))
+        {
+            CHOC_FAIL ("Failed to load patch");
+            return;
+        }
+
+        const auto brokenSource = R"(
+            processor Test [[ main ]]
+            {
+                output stream float32 out;
+                void main() { loop { out <- nope; advance(); } }
+            }
+        )";
+
+        CHOC_EXPECT_FALSE (loadTestPatch (patch, createBasicManifest(), brokenSource, 4, 4, 0, 1));
+        CHOC_EXPECT_FALSE (patch.isCrossfading());
+
+        std::array<float, 4> buffer {};
+        std::array<float*, 1> buffers { { buffer.data() } };
+        patch.process (buffers.data(), 4, [] (auto&&...) {});
+        CHOC_EXPECT_NEAR (buffer[0], 1.0f, 0.0001f);
+        CHOC_EXPECT_NEAR (buffer[3], 1.0f, 0.0001f);
+    }
+
+    {
+        CHOC_TEST (UnloadDuringACrossfadeStopsCleanly)
+
+        Patch patch;
+        initTestPatch (patch);
+        patch.setHotSwapCrossfadeFrames (64);
+
+        if (! loadConstant (patch, 1.0f))
+        {
+            CHOC_FAIL ("Failed to load patch");
+            return;
+        }
+
+        std::array<float, 4> buffer {};
+        std::array<float*, 1> buffers { { buffer.data() } };
+        patch.process (buffers.data(), 4, [] (auto&&...) {});
+        CHOC_EXPECT_TRUE (loadConstant (patch, 0.0f));
+        CHOC_EXPECT_TRUE (patch.isCrossfading());
+
+        patch.unload();
+        CHOC_EXPECT_FALSE (patch.isPlayable());
+        CHOC_EXPECT_FALSE (patch.isCrossfading());
+    }
+}
+
 /// Tests for the seamless renderer hot-swap in Patch::setNewRenderer: a rebuild
 /// while a renderer is live must not stop and restart playback, must keep audio
 /// flowing, must tell the views, and a failed rebuild must leave the old
@@ -3387,6 +3708,7 @@ static bool runUnitTests (choc::test::TestProgress& progress)
     runDebugHookTests (progress);
     runEndpointDrainTests (progress);
     runRealtimeOutputEventTapTests (progress);
+    runHotSwapContinuityTests (progress);
     runHotSwapTests (progress);
 
     return progress.numFails == 0;
