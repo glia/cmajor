@@ -382,6 +382,48 @@ static void runHotSwapContinuityTests (choc::test::TestProgress& progress)
     }
 
     {
+        CHOC_TEST (JITCacheKeyNamesTheTargetItWasBuiltFor)
+
+        // A universal binary shares one on-disk JIT cache between its x86_64
+        // and arm64 slices (a Rosetta host and a native one on the same
+        // machine). The cached bitcode carries its target's data layout, so
+        // an entry written by one slice must never be a hit for the other:
+        // the key has to name the target.
+        struct RecordingCache final  : public choc::com::ObjectWithAtomicRefCount<CacheDatabaseInterface, RecordingCache>
+        {
+            void store (const char* key, const void*, uint64_t) override   { keys.push_back (key); }
+            uint64_t reload (const char*, void*, uint64_t) override        { return 0; }
+            std::vector<std::string> keys;
+        };
+
+        auto cache = choc::com::create<RecordingCache>();
+        Patch patch;
+        initTestPatch (patch);
+        patch.cache = CacheDatabaseInterface::Ptr (cache);
+
+        if (! loadConstant (patch, 1.0f))
+        {
+            CHOC_FAIL ("Failed to load patch");
+            return;
+        }
+
+        CHOC_EXPECT_EQ (cache->keys.size(), (size_t) 1);
+
+        if (! cache->keys.empty())
+        {
+            const auto& key = cache->keys.front();
+           #if defined (__aarch64__) || defined (__arm64__)
+            const std::string arch = "arm64";
+           #elif defined (__x86_64__) || defined (_M_X64)
+            const std::string arch = "x86_64";
+           #else
+            const std::string arch = "-";
+           #endif
+            CHOC_EXPECT_TRUE (key.find (arch) != std::string::npos);
+        }
+    }
+
+    {
         CHOC_TEST (TwoPatchesCanRebuildAtTheSameMoment)
 
         // A DAW with several instances rebuilds them at once (e.g. a project

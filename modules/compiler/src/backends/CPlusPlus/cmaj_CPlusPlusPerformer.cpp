@@ -237,6 +237,7 @@ struct CPlusPlusEngine
     EngineBase<CPlusPlusEngine>& engine;
 
     static std::string getEngineVersion()   { return "cpp1"; }
+    static std::string getCacheTargetDescription()   { return {}; }
 
     static constexpr bool canUseForwardBranches = true;
     static constexpr bool usesDynamicRateAndSessionID = true;

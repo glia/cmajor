@@ -235,7 +235,17 @@ struct EngineBase  : public choc::com::ObjectWithAtomicRefCount<EngineInterface,
         hash.addInput (implementation->getEngineVersion());
         hash.addInput (BuildSettings (buildSettings).setSessionID (0).toJSON());
 
-        return std::string (mainProcessor->getName()) + "_" + choc::text::createHexString (hash.getHash());
+        // The target is part of the key, and visible in it: a universal
+        // binary's x86_64 and arm64 slices share one cache folder, and the
+        // bitcode an entry holds carries its target's data layout, so an
+        // entry from one slice must never be a hit for the other.
+        auto target = Implementation::getCacheTargetDescription();
+        hash.addInput (target);
+
+        if (target.empty())
+            return std::string (mainProcessor->getName()) + "_" + choc::text::createHexString (hash.getHash());
+
+        return std::string (mainProcessor->getName()) + "_" + target + "_" + choc::text::createHexString (hash.getHash());
     }
 
     //==============================================================================
