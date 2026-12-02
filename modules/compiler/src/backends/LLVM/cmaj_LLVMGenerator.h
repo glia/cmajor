@@ -17,10 +17,32 @@
 //  DISCLAIMED.
 
 #include <iostream>
+#include <cstdlib>
 
 #include "choc/memory/choc_Endianness.h"
 #include "../../codegen/cmaj_CodeGenHelpers.h"
 #include "../../validation/cmaj_ValidationUtilities.h"
+
+#if CMAJ_ENABLE_ENZYME
+ #include "choc/platform/choc_DisableAllWarnings.h"
+ #include "Enzyme/CApi.h"
+ #include "llvm/IR/DiagnosticInfo.h"
+ #include "llvm/IR/DiagnosticPrinter.h"
+ #include "choc/platform/choc_ReenableAllWarnings.h"
+#endif
+
+#if CMAJ_ENABLE_ENZYME
+// Enzyme's diagnostic switches (defined in the Enzyme sources with external
+// linkage); CMAJ_ENZYME_DEBUG=1 in the environment turns them on.
+extern ::llvm::cl::opt<bool> EnzymePrint;
+extern ::llvm::cl::opt<bool> EnzymePrintType;
+extern ::llvm::cl::opt<bool> EnzymePrintActivity;
+extern ::llvm::cl::opt<bool> looseTypeAnalysis;
+extern ::llvm::cl::opt<bool> EnzymeTypeWarning;
+
+// Defined in Enzyme's CApi.cpp but missing from its header.
+extern "C" void EnzymeLogicErasePreprocessedFunctions (EnzymeLogicRef);
+#endif
 
 namespace cmaj::llvm
 {
@@ -50,6 +72,7 @@ struct LLVMCodeGenerator
         targetModule->setTargetTriple (targetTriple);
 
         useFastMaths = buildSettings.shouldUseFastMaths();
+        writeVectorElementsInPlace = buildSettings.getTangentWidth() > 0 && ! webAssemblyMode;
 
         auto& mainProcessor = program.getMainProcessor();
 
@@ -99,6 +122,9 @@ struct LLVMCodeGenerator
             CMAJ_ASSERT_FALSE;
         }
        #endif
+
+        if (auto width = buildSettings.getTangentWidth(); width > 0 && ! webAssemblyMode)
+            createTangentFunction (width);
 
         dumpDebugPrintout ("Pre optimisation", false);
         codeGenerator = nullptr;
@@ -217,6 +243,7 @@ struct LLVMCodeGenerator
     static std::string getInitFunctionName()              { return "initialise"; }
     static std::string getAdvanceOneFrameFunctionName()   { return "advanceOneFrame"; }
     static std::string getAdvanceBlockFunctionName()      { return "advanceBlock"; }
+    static std::string getAdvanceWithTangentsFunctionName() { return "advanceWithTangents"; }
 
     // parameter variables bigger than this will be passed as a byval pointer to
     // avoid llvm choking on store operations for large arrays
@@ -249,6 +276,7 @@ struct LLVMCodeGenerator
     ptr<AST::StructType> stateStruct, ioStruct;
     ptr<CodeGenerator<LLVMCodeGenerator>> codeGenerator;
     bool useFastMaths = false;
+    bool writeVectorElementsInPlace = false;   // tangent builds only: see addAssignToReference
 
     /// Relaxes the target machine's floating-point model to match the fast-maths
     /// IR flags: no NaN/Inf assumptions, no trapping, and permission for the
@@ -438,22 +466,289 @@ struct LLVMCodeGenerator
         return std::string (result.begin(), result.end());
     }
 
+    //==============================================================================
+    // Tangent lanes: forward-mode derivatives of the whole program, from Enzyme.
+    //
+    // Asked for with BuildSettings::setTangentWidth (N). After code generation and
+    // before optimisation, Enzyme differentiates the advance function with the state
+    // and IO blocks duplicated (one shadow per lane) and the frame count constant,
+    // and this exports a C-callable wrapper around the result:
+    //
+    //    void advanceWithTangents (state, void* tangentStates[N], io, void* tangentIOs[N] [, frames])
+    //
+    // Lane i of the shadow state then holds d(state)/d(seed_i), carried across
+    // frames by the program's own arithmetic, and lane i of the shadow IO holds
+    // d(outputs)/d(seed_i) for the block. The derivative is optimised with the rest
+    // of the program and cached with it (the width is part of the build settings).
+    void createTangentFunction (uint32_t width)
+    {
+       #if CMAJ_ENABLE_ENZYME
+        const bool debug = std::getenv ("CMAJ_ENZYME_DEBUG") != nullptr;
+
+        if (debug)
+        {
+            EnzymePrint = true;
+            EnzymePrintType = true;
+            EnzymePrintActivity = true;
+        }
+
+        // Enzyme reports its "assumed integer" guesses and other remarks through
+        // the context's diagnostic handler; only errors are worth the host's
+        // stderr unless debugging.
+        EnzymeTypeWarning = debug;
+        context->setDiagnosticHandlerCallBack ([] (const ::llvm::DiagnosticInfo* info, void* isDebug)
+        {
+            if (isDebug != nullptr || info->getSeverity() == ::llvm::DS_Error)
+            {
+                ::llvm::DiagnosticPrinterRawOStream printer (::llvm::errs());
+                ::llvm::errs() << ::llvm::LLVMContext::getDiagnosticMessagePrefix (info->getSeverity()) << ": ";
+                info->print (printer);
+                ::llvm::errs() << "\n";
+            }
+        }, debug ? this : nullptr);
+
+        // Cmajor's generated IR keeps integers in integer registers and floats in
+        // float registers (the only exception is the reinterpret intrinsic pair), so
+        // an integer-typed value Enzyme's type analysis cannot otherwise classify
+        // (a state-resident counter, say) really is an integer and carries no
+        // derivative. "Loose" type analysis lets Enzyme assume exactly that
+        // instead of failing on the first such value.
+        looseTypeAnalysis = true;
+
+        // Enzyme works on simplified IR: its own plug-in registers itself after
+        // LLVM's module simplification (inlining, SROA, instcombine), which turns
+        // the integer bookkeeping around ramps and loop counters into plainly typed
+        // loads and stores. Vectorisation and unrolling are left to the pass that
+        // runs after differentiation, as Enzyme advises.
+        runOptimisationPipeline (::llvm::OptimizationLevel::O2, Pipeline::beforeDifferentiation);
+        dumpTangentIR ("before");
+
+        auto isBlock = true;
+        auto* advance = targetModule->getFunction (getAdvanceBlockFunctionName());
+
+        if (advance == nullptr)
+        {
+            isBlock = false;
+            advance = targetModule->getFunction (getAdvanceOneFrameFunctionName());
+        }
+
+        if (advance == nullptr)
+            throwError (Errors::failedToLink ("Tangents: no advance function to differentiate"));
+
+        // The pointer arguments (state, io) are duplicated: each gets a shadow per
+        // lane. The frame count is an inactive integer.
+        std::vector<CDIFFE_TYPE> activity;
+        std::vector<CTypeTreeRef> argTypes;
+        std::vector<IntList> knownValues;
+        std::vector<uint8_t> overwritten;
+
+        for (auto& arg : advance->args())
+        {
+            activity.push_back (arg.getType()->isPointerTy() ? DFT_DUP_ARG : DFT_CONSTANT);
+            argTypes.push_back (EnzymeNewTypeTree());
+            knownValues.push_back ({ nullptr, 0 });
+            overwritten.push_back (0);
+        }
+
+        auto returnType = EnzymeNewTypeTree();
+        CFnTypeInfo typeInfo { argTypes.data(), returnType, knownValues.data() };
+
+        auto logic = CreateEnzymeLogic (/*PostOpt*/ 0);
+        auto typeAnalysis = CreateTypeAnalysis (logic, nullptr, nullptr, 0);
+
+        auto derivativeRef = EnzymeCreateForwardDiff (logic, nullptr, nullptr, ::llvm::wrap (advance),
+                                                      DFT_CONSTANT, activity.data(), activity.size(),
+                                                      typeAnalysis, /*returnValue*/ 0, DEM_ForwardMode,
+                                                      /*freeMemory*/ 1, /*runtimeActivity*/ 0, /*strongZero*/ 0,
+                                                      width, nullptr, typeInfo, /*subsequent_calls_may_write*/ 0,
+                                                      overwritten.data(), overwritten.size(), nullptr);
+
+        FreeTypeAnalysis (typeAnalysis);
+
+        // Enzyme differentiates a simplified clone of the function
+        // ("preprocess_advanceBlock") and leaves it in the module with external
+        // linkage. Nothing calls it; left there it would be optimised and
+        // compiled with everything else, a second copy of the whole program.
+        EnzymeLogicErasePreprocessedFunctions (logic);
+        FreeEnzymeLogic (logic);
+        EnzymeFreeTypeTree (returnType);
+
+        for (auto t : argTypes)
+            EnzymeFreeTypeTree (t);
+
+        auto* derivative = derivativeRef != nullptr ? ::llvm::dyn_cast<::llvm::Function> (::llvm::unwrap (derivativeRef)) : nullptr;
+
+        if (derivative == nullptr)
+            throwError (Errors::failedToLink ("Tangents: Enzyme could not differentiate the program"));
+
+        createTangentWrapper (*derivative, width, isBlock);
+        dumpTangentIR ("after");
+        checkTangentIR();
+       #else
+        (void) width;
+        throwError (Errors::failedToLink ("Tangents: this build of the compiler has no Enzyme support"));
+       #endif
+    }
+
+    /// Diagnosis: with CMAJ_TANGENT_DUMP_IR=/some/prefix in the environment the
+    /// module is written to <prefix>.before.ll (what Enzyme is given) and
+    /// <prefix>.after.ll (with the derivative, before the final optimisation).
+    void dumpTangentIR (const char* stage)
+    {
+        if (auto* prefix = std::getenv ("CMAJ_TANGENT_DUMP_IR"))
+        {
+            std::error_code error;
+            ::llvm::raw_fd_ostream out (std::string (prefix) + "." + stage + ".ll", error);
+
+            if (! error)
+                targetModule->print (out, nullptr);
+        }
+    }
+
+    /// The derivative goes through the same optimisation pipeline as the program,
+    /// and LLVM's passes assert (and, in a build without assertions, miscompile)
+    /// on IR that is not well formed. A link that would do that has to fail with
+    /// a message instead of taking the host process down, so the module is
+    /// verified once Enzyme has finished with it.
+    void checkTangentIR()
+    {
+        std::string report;
+        ::llvm::raw_string_ostream out (report);
+
+        if (::llvm::verifyModule (*targetModule, std::addressof (out)))
+        {
+            out.flush();
+
+            if (std::getenv ("CMAJ_ENZYME_DEBUG") != nullptr || std::getenv ("CMAJ_TANGENT_DUMP_IR") != nullptr)
+                ::llvm::errs() << report << "\n";
+
+            if (report.length() > 600)
+                report = report.substr (0, 600) + "...";
+
+            throwError (Errors::failedToLink ("Tangents: the derivative is not valid IR (" + choc::text::trim (report) + ")"));
+        }
+    }
+
+    /// The exported wrapper: loads the per-lane shadow pointers into the aggregate
+    /// Enzyme's vector-mode signature takes ([N x ptr] for N > 1, ptr for N == 1),
+    /// so the host can call it with plain arrays of pointers.
+    void createTangentWrapper (::llvm::Function& derivative, uint32_t width, bool isBlock)
+    {
+        auto& ctx = *context;
+        auto* pointerType = ::llvm::PointerType::get (ctx, 0);
+        auto* int32Type = ::llvm::Type::getInt32Ty (ctx);
+
+        std::vector<::llvm::Type*> paramTypes { pointerType, pointerType, pointerType, pointerType };
+
+        if (isBlock)
+            paramTypes.push_back (int32Type);
+
+        auto* wrapper = ::llvm::Function::Create (::llvm::FunctionType::get (::llvm::Type::getVoidTy (ctx), paramTypes, false),
+                                                  ::llvm::GlobalValue::LinkageTypes::ExternalLinkage,
+                                                  getAdvanceWithTangentsFunctionName(), targetModule.get());
+        wrapper->addFnAttr ("wasm-export-name", wrapper->getName());
+
+        auto* block = ::llvm::BasicBlock::Create (ctx, "entry", wrapper);
+        ::llvm::IRBuilder<> builder (block);
+
+        auto loadShadows = [&] (::llvm::Value* arrayOfPointers) -> ::llvm::Value*
+        {
+            if (width == 1)
+                return builder.CreateLoad (pointerType, arrayOfPointers);
+
+            ::llvm::Value* aggregate = ::llvm::UndefValue::get (::llvm::ArrayType::get (pointerType, width));
+
+            for (uint32_t i = 0; i < width; ++i)
+            {
+                auto* element = builder.CreateConstInBoundsGEP1_32 (pointerType, arrayOfPointers, i);
+                aggregate = builder.CreateInsertValue (aggregate, builder.CreateLoad (pointerType, element), i);
+            }
+
+            return aggregate;
+        };
+
+        std::vector<::llvm::Value*> args { wrapper->getArg (0), loadShadows (wrapper->getArg (1)),
+                                           wrapper->getArg (2), loadShadows (wrapper->getArg (3)) };
+
+        if (isBlock)
+            args.push_back (wrapper->getArg (4));
+
+        auto* derivativeType = derivative.getFunctionType();
+
+        if (derivativeType->getNumParams() != args.size())
+            throwError (Errors::failedToLink ("Tangents: unexpected derivative signature"));
+
+        for (size_t i = 0; i < args.size(); ++i)
+            if (derivativeType->getParamType (static_cast<unsigned> (i)) != args[i]->getType())
+                throwError (Errors::failedToLink ("Tangents: unexpected derivative argument type"));
+
+        builder.CreateCall (&derivative, args);
+        builder.CreateRetVoid();
+    }
+
     void applyOptimisationPasses()
     {
         auto optLevel = getOptimisationLevelWithDefault (buildSettings.getOptimisationLevel());
 
+        auto getOptimisationLevel = [optLevel] () -> ::llvm::OptimizationLevel
+        {
+            if (optLevel <= 0)   return ::llvm::OptimizationLevel::O0;
+            if (optLevel == 1)   return ::llvm::OptimizationLevel::O1;
+            if (optLevel == 2)   return ::llvm::OptimizationLevel::O2;
+
+            return ::llvm::OptimizationLevel::O3;
+        };
+
+        runOptimisationPipeline (getOptimisationLevel(), Pipeline::program);
+    }
+
+    /// The two uses of LLVM's default pipeline.
+    enum class Pipeline
+    {
+        program,                 ///< the program as it will run (every build, with or without lanes)
+        beforeDifferentiation    ///< the simplification Enzyme is given (tangent builds only)
+    };
+
+    /// What a pipeline may do with loops and straight-line arithmetic. A pure
+    /// function of the two things it depends on, so that the choice can be
+    /// read (and was once got wrong: the "before differentiation" switch was
+    /// wired to fast maths, and every plain build below -O4 lost its loop
+    /// vectoriser and unroller).
+    ///
+    ///  - The program's pipeline keeps LLVM's defaults at every level: loop
+    ///    vectorisation, interleaving and unrolling on. Superword-level
+    ///    (straight-line) vectorisation is off by default; it is what packs
+    ///    per-sample DSP arithmetic into SIMD lanes, so it goes on with the
+    ///    other fast-maths relaxations, and only with them.
+    ///  - Before differentiation all three are off: Enzyme is given scalar
+    ///    loops, and the pipeline that runs afterwards vectorises the program
+    ///    and its derivative together.
+    static ::llvm::PipelineTuningOptions getPipelineTuningOptions (Pipeline pipeline, bool fastMaths)
+    {
+        ::llvm::PipelineTuningOptions pto;
+
+        if (pipeline == Pipeline::beforeDifferentiation)
+        {
+            pto.LoopVectorization = false;
+            pto.SLPVectorization = false;
+            pto.LoopUnrolling = false;
+        }
+        else if (fastMaths)
+        {
+            pto.SLPVectorization = true;
+        }
+
+        return pto;
+    }
+
+    /// Runs LLVM's default pipeline for the given level over the module.
+    void runOptimisationPipeline (::llvm::OptimizationLevel level, Pipeline pipeline)
+    {
         ::llvm::LoopAnalysisManager             loopAnalysisManager;
         ::llvm::FunctionAnalysisManager         functionAnalysisManager;
         ::llvm::CGSCCAnalysisManager            cGSCCAnalysisManager;
         ::llvm::ModuleAnalysisManager           moduleAnalysisManager;
-        ::llvm::PipelineTuningOptions pto;
-
-        // Loop vectorisation, unrolling and interleaving are on by default in the
-        // pipeline, but superword-level (straight-line) vectorisation is not; it
-        // is what packs per-sample DSP arithmetic into SIMD lanes, so enable it
-        // alongside the other fast-maths relaxations.
-        if (useFastMaths)
-            pto.SLPVectorization = true;
+        auto pto = getPipelineTuningOptions (pipeline, useFastMaths);
 
 #if defined (__linux__) && defined (__arm__)
         // Do not use the full optimisation passes on arm32 due to compilation issues (for now)
@@ -474,24 +769,10 @@ struct LLVMCodeGenerator
                                           cGSCCAnalysisManager,
                                           moduleAnalysisManager);
 
-        if (optLevel > 0)
-        {
-            auto getOptimisationLevel = [optLevel] () -> ::llvm::OptimizationLevel
-            {
-                if (optLevel <= 1)   return ::llvm::OptimizationLevel::O1;
-                if (optLevel == 2)   return ::llvm::OptimizationLevel::O2;
-
-                return ::llvm::OptimizationLevel::O3;
-            };
-
-            passBuilder.buildPerModuleDefaultPipeline (getOptimisationLevel())
-                .run (*targetModule, moduleAnalysisManager);
-        }
+        if (level != ::llvm::OptimizationLevel::O0)
+            passBuilder.buildPerModuleDefaultPipeline (level).run (*targetModule, moduleAnalysisManager);
         else
-        {
-            passBuilder.buildO0DefaultPipeline (::llvm::OptimizationLevel::O0)
-                .run (*targetModule, moduleAnalysisManager);
-        }
+            passBuilder.buildO0DefaultPipeline (::llvm::OptimizationLevel::O0).run (*targetModule, moduleAnalysisManager);
     }
 
     std::unique_ptr<NativeTypeLayout> createNativeTypeLayout (const AST::TypeBase& targetType)
@@ -1229,9 +1510,65 @@ struct LLVMCodeGenerator
                                 : createNullConstant (getLLVMType (*target.type));
 
             auto& b = getBlockBuilder();
-            source = b.CreateInsertElement (dereference (target.value, getLLVMType (*target.vectorType)),
-                                            source,
-                                            dereference (target.vectorIndex, target.vectorIndex->getType()));
+            auto index = dereference (target.vectorIndex, target.vectorIndex->getType());
+
+            auto vectorType = getLLVMType (*target.vectorType);
+
+            // Tangent builds only (a plain build's code is not changed here): an
+            // element written at a computed index is stored straight into its
+            // slot,
+            //
+            //     %slot = getelementptr inbounds T, ptr %p, i64 %i
+            //     store T %x, ptr %slot
+            //
+            // instead of the usual
+            //
+            //     %v = load <N x T>, ptr %p
+            //     %w = insertelement <N x T> %v, T %x, i32 %i
+            //     store <N x T> %w, ptr %p
+            //
+            // LLVM 20's VectorCombine (foldSingleElementStore) asserts, taking the
+            // host process down, on that triple when %i is an `and` or `urem` of a
+            // value it cannot prove is not poison and it cannot prove that nothing
+            // writes to %p between the load and the store, which includes giving
+            // up after 30 instructions: it leaves early with a "freeze the index"
+            // decision still pending (VectorCombine.cpp:1211). A derivative puts
+            // every lane's shadow load, insert and store between the two, so the
+            // more lanes, the more programs reach it (the Harmony Engine at 8
+            // lanes, then at 16). Freezing the index here, the first fix, was not
+            // enough: the Harmony Engine at 16 lanes still reached the assertion,
+            // with indices in the IR Enzyme was given that no longer carried the
+            // freeze (the likely route, not proven: InstCombine folds the freeze
+            // of a loop counter into the counter's start value, and VectorCombine
+            // does not see through the loop that the counter is then well
+            // defined). Without the triple there is nothing for it to fold: the
+            // slot store is the very form VectorCombine is trying to produce.
+            //
+            // The index is in range by construction (the front end wraps or
+            // clamps every computed index), as it is for the element of an array.
+            if (writeVectorElementsInPlace && ! ::llvm::isa<::llvm::Constant> (index))
+            {
+                if (auto fixedVector = ::llvm::dyn_cast<::llvm::FixedVectorType> (vectorType))
+                {
+                    auto elementType = fixedVector->getElementType();
+                    auto& layout = targetModule->getDataLayout();
+
+                    // (an element that does not fill its own storage, a bool, has no slot to point at)
+                    if (source->getType() == elementType
+                         && layout.typeSizeEqualsStoreSize (elementType)
+                         && layout.getTypeAllocSize (elementType) == layout.getTypeStoreSize (elementType))
+                    {
+                        auto slot = b.CreateInBoundsGEP (elementType, target.value,
+                                                         b.CreateZExtOrTrunc (index, ::llvm::Type::getInt64Ty (*context)));
+                        b.CreateStore (source, slot);
+                        return;
+                    }
+                }
+
+                index = b.CreateFreeze (index);
+            }
+
+            source = b.CreateInsertElement (dereference (target.value, vectorType), source, index);
             b.CreateStore (source, target.value);
             return;
         }

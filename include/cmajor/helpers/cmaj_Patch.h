@@ -374,6 +374,19 @@ struct Patch
     /// because if no callback is supplied, no checking will be done.
     std::function<void()> handleInfiniteLoop;
 
+    /// Optional: called on the audio thread at the end of every process call,
+    /// under the renderer swap lock, with the performer that rendered the block.
+    /// A host can take a state snapshot here that is consistent with a block
+    /// boundary (see AudioMIDIPerformer::performer and Performer::getState).
+    /// Keep it short and allocation-free: the audio thread is waiting.
+    std::function<void(AudioMIDIPerformer&)> afterProcessBlock;
+
+    /// The mutex that serialises JIT builds in this process. A host that
+    /// builds an engine of its own from this patch's program (a shadow copy,
+    /// say) must hold it around load() and link(), for the reason given at
+    /// Build::getProcessWideBuildLock().
+    static std::mutex& getProcessWideBuildLock();
+
     LoadParams lastLoadParams;
 
 private:
@@ -2660,10 +2673,20 @@ inline void Patch::endChunkedProcess()
     clientEventQueue->endOfProcessCallback();
 
     if (processingRenderer != nullptr)
+    {
         processingRenderer->endProcessBlock();
+
+        if (afterProcessBlock && processingRenderer->isPlayable())
+            afterProcessBlock (processingRenderer->getPerformer());
+    }
 
     processingRenderer = nullptr;
     rendererSwapLock.unlock();
+}
+
+inline std::mutex& Patch::getProcessWideBuildLock()
+{
+    return Build::getProcessWideBuildLock();
 }
 
 template <typename RenderIncoming>

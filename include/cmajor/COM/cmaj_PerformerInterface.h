@@ -165,6 +165,51 @@ struct PerformerInterface   : public choc::com::Object
     /// same linked program (same Engine::link() output). Passing a snapshot
     /// from a different program results in undefined behaviour.
     virtual void restoreState (const void* /*srcBuffer*/, uint32_t /*bufferSize*/) {}
+
+    //==============================================================================
+    /// Forward-mode derivatives ("tangents"). A program linked with
+    /// BuildSettings::setTangentWidth (N), on a back-end that supports it (the LLVM
+    /// JIT, through Enzyme), carries N tangent lanes next to its own state: lane i
+    /// holds d(every state variable)/d(seed_i) and d(every output)/d(seed_i), where
+    /// seed_i is whatever the host added to the lane with seedTangent(). The lanes
+    /// advance together with the program and are propagated through its own
+    /// arithmetic across frames, so a lane seeded on a parameter carries the exact
+    /// sensitivity of the running program to that parameter.
+    /// Returns 0 when the program has no tangent lanes.
+    virtual uint32_t getTangentWidth() { return 0; }
+
+    /// Zeroes every tangent lane (state and outputs). Call this at the start of a
+    /// training window, before seeding.
+    virtual Result clearTangents() { return Result::TangentsNotAvailable; }
+
+    /// Adds `value` to the tangent of an input value endpoint in the given lane.
+    /// Seeding lane i with 1.0 on parameter p makes lane i carry d(...)/dp. The
+    /// endpoint must be a float32 or float64 input value endpoint. The program's
+    /// own state is not touched; the seed is delivered by the next
+    /// advanceWithTangents(), so seeding, setting values and restoring a state
+    /// snapshot may come in any order before it.
+    virtual Result seedTangent (uint32_t /*lane*/, EndpointHandle, double /*value*/) { return Result::TangentsNotAvailable; }
+
+    /// Renders the next block as advance() does, and advances every tangent lane
+    /// alongside it. Costs roughly (1 + width) times advance().
+    ///
+    /// An endpoint seeded since the last call presents a changed value on the
+    /// first frame, so that the seed reaches the nodes of a graph and any
+    /// coefficient the program caches behind a "has the knob moved?" test: if
+    /// the host has not moved the knob itself, it is sent to a neighbouring
+    /// float (one unit in the last place, towards the inside of the endpoint's
+    /// declared range when it sits at an edge), and back to the host's own bits
+    /// by the next seed. A knob at zero, a non-finite one and one annotated as
+    /// a choice (discrete, boolean, a text list) are not moved.
+    ///
+    /// Event handlers called by the host (addInputEvent) run on the program
+    /// alone: state they overwrite keeps the tangent it had. reset() clears the
+    /// lanes and any seed not yet delivered. See docs/features/Tangent-Lanes.md.
+    virtual Result advanceWithTangents() { return Result::TangentsNotAvailable; }
+
+    /// Copies the tangent of an output stream endpoint for the given lane, in the
+    /// same layout copyOutputFrames() uses. Only valid after advanceWithTangents().
+    virtual Result copyTangentOutputFrames (uint32_t /*lane*/, EndpointHandle, void* /*dest*/, uint32_t /*numFramesToCopy*/) { return Result::TangentsNotAvailable; }
 };
 
 using PerformerPtr = choc::com::Ptr<PerformerInterface>;

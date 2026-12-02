@@ -69,6 +69,7 @@ cmaj <command> [options]    Runs the given command. Options can include the foll
     --debug                 Turn on debug output from the performer
     --sessionID=n           Set the session id to the given value
     --eventBufferSize=n     Set the max number of events per buffer
+    --tangentWidth=n        Link n forward-mode tangent lanes next to the program (LLVM engine, needs Enzyme)
     --engine=<type>         Use the specified engine - e.g. llvm, webview, cpp
                             When using cpp, the additional options --overrideCompiler=<v>,
                             --extraCompileArgs=<v> and --extraLinkerArgs=<v> can be specified to 
@@ -189,6 +190,9 @@ static cmaj::BuildSettings parseBuildArgs (choc::ArgumentList& args)
 
     if (auto maxStackSize = args.removeIntValue<uint32_t> ("--maxStackSize"))
         buildSettings.setMaxStackSize (*maxStackSize);
+
+    if (auto tangentWidth = args.removeIntValue<uint32_t> ("--tangentWidth"))
+        buildSettings.setTangentWidth (*tangentWidth);
 
     return buildSettings;
 }
