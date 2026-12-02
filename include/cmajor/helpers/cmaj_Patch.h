@@ -515,6 +515,17 @@ struct Patch::ClientEventQueue
     ClientEventQueue (Patch& p) : patch (p)
     {
         cpu.handleCPULevel = [this] (float newLevel) { postCPULevel (newLevel); };
+
+        // Sized once, here, and never reset: VariableSizeFIFO::reset is not
+        // safe against a concurrent push, and pushes come from the audio
+        // thread (levels, CPU), from whichever thread sets a parameter, and,
+        // during a hot swap, from the outgoing renderer that is still
+        // processing. A reset caught mid-push republished the old write
+        // position over the emptied buffer, leaving a zero ("wrap") header at
+        // offset 0 that popAllAvailable followed back to offset 0 forever,
+        // freezing the message thread (Ableton Live, 2026-10-16). Events left
+        // over from a previous renderer are harmless to dispatch.
+        fifo.reset (patch.clientEventQueueSize);
     }
 
     ~ClientEventQueue() { stop(); }
@@ -523,17 +534,29 @@ struct Patch::ClientEventQueue
     {
         dispatchClientEventsCallback.reset();
         clientEventHandlerThread.stop();
+        running = false;
     }
 
+    /// Called for every renderer that is installed, including hot swaps while
+    /// audio is running: it must not disturb a queue that is already live.
     void prepare (double sampleRate)
     {
-        cpu.reset (sampleRate);
-        fifo.reset (patch.clientEventQueueSize);
+        if (sampleRate != preparedSampleRate)
+        {
+            cpu.reset (sampleRate);
+            preparedSampleRate = sampleRate;
+        }
+
+        if (running)
+            return;
+
         dispatchClientEventsCallback = [this] { dispatchClientEvents(); };
         clientEventHandlerThread.start (0, [this]
         {
             choc::messageloop::postMessage ([dispatchEvents = dispatchClientEventsCallback] { dispatchEvents(); });
         });
+
+        running = true;
     }
 
     void postParameterChange (const std::string& endpointID, float value)
@@ -804,6 +827,8 @@ struct Patch::ClientEventQueue
     choc::threading::ThreadSafeFunctor<std::function<void()>> dispatchClientEventsCallback;
     MIDIEvents::SerialisedShortMIDIMessage serialisedMIDIMessage;
     bool triggerDispatchOnEndOfBlock = false;
+    bool running = false;                   // message thread only (prepare/stop)
+    double preparedSampleRate = 0;
     uint32_t framesProcessedInBlock = 0;
 
     CPUMonitor cpu;
