@@ -54,6 +54,8 @@
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Object/ObjectFile.h"
+#include "llvm/Transforms/Utils/SplitModule.h"
 
 #include "choc/platform/choc_ReenableAllWarnings.h"
 #include "choc/memory/choc_AlignedMemoryBlock.h"
@@ -246,12 +248,21 @@ struct LLJITHolder
         CMAJ_ASSERT_FALSE;
     }
 
-    void load (::llvm::orc::ThreadSafeModule&& module)
+    /// Adds an object file (one part of LLVMCodeGenerator::emitObjectCode) to
+    /// the JIT. Objects added to the same JIT link against each other, and are
+    /// linked lazily, on the first lookup.
+    void addObjectFile (const std::string& objectCode)
     {
-        auto err = lljit->addIRModule (std::move (module));
-        CMAJ_ASSERT (! err);
-        err = lljit->initialize (lljit->getMainJITDylib());
-        CMAJ_ASSERT (! err);
+        auto buffer = ::llvm::MemoryBuffer::getMemBufferCopy ({ objectCode.data(), objectCode.size() }, "cmajor");
+
+        if (auto err = lljit->addObjectFile (std::move (buffer)))
+            throwError (Errors::failedToJit (toString (std::move (err))));
+    }
+
+    void initialise()
+    {
+        if (auto err = lljit->initialize (lljit->getMainJITDylib()))
+            throwError (Errors::failedToJit (toString (std::move (err))));
     }
 
     void addExternalFunctionSymbols (const std::unordered_map<std::string, void*>& functionPointers)
@@ -320,15 +331,56 @@ struct LLVMEngine
 
     EngineBase<LLVMEngine>& engine;
 
-    static std::string getEngineVersion()   { return "llvm1"; }
+    // Bumped whenever the cache entry layout changes (see LinkedCode::storeObjectsInCache)
+    static std::string getEngineVersion()   { return "llvm2"; }
 
-    /// `arch-vendor-os` of the process the JIT runs in (no OS version, so a
-    /// system update does not discard the cache). See EngineBase::getCacheKey.
+    /// `arch-vendor-os-cpu` of the process the JIT runs in (no OS version, so a
+    /// system update does not discard the cache). A cache entry holds native
+    /// object code built for the CPU it was compiled on, so the CPU is part of
+    /// the name and its feature set part of the hash (getCacheTargetFeatures).
+    /// See EngineBase::getCacheKey.
     static std::string getCacheTargetDescription()
     {
         const ::llvm::Triple triple { ::llvm::sys::getProcessTriple() };
+        auto cpu = ::llvm::sys::getHostCPUName().str();
+
+        if (cpu.empty())
+            cpu = "generic";
+
+        // The key's own separators are '-' and '_'
+        for (auto& c : cpu)
+            if (c == '-' || c == '_')
+                c = '.';
+
         return triple.getArchName().str() + "-" + triple.getVendorName().str() + "-"
-                 + std::string (::llvm::Triple::getOSTypeName (triple.getOS()));
+                 + std::string (::llvm::Triple::getOSTypeName (triple.getOS())) + "-" + cpu;
+    }
+
+    /// The host CPU's feature set, in a stable order, for the cache key's hash.
+    static std::string getCacheTargetFeatures()
+    {
+        std::vector<std::string> features;
+
+        for (auto& f : ::llvm::sys::getHostCPUFeatures())
+            if (f.second)
+                features.push_back (f.first().str());
+
+        std::sort (features.begin(), features.end());
+        return choc::text::joinStrings (features, ",");
+    }
+
+    /// How many threads native codegen may use: the engine option
+    /// "codegenThreads" if given, else the number of cores, capped.
+    unsigned getNumCodegenThreads() const
+    {
+        auto& options = engine.options;
+
+        if (options.isObject() && options.hasObjectMember ("codegenThreads"))
+            if (auto n = options["codegenThreads"].getWithDefault<int64_t> (0); n > 0)
+                return static_cast<unsigned> (n);
+
+        auto cores = std::thread::hardware_concurrency();
+        return cores == 0 ? 1u : std::min (cores, 8u);
     }
 
     static constexpr bool canUseForwardBranches = true;
@@ -360,11 +412,64 @@ struct LLVMEngine
 
             codeGen.addNativeOverriddenFunctions (llvmEngine.engine.program->externalFunctionManager);
 
-            bool loadedFromCache = loadFromCache (codeGen, cache, cacheKey);
+            // The link is reported in phases ("link/..."), so a host can show
+            // where a slow load spent its time. A program that has been built
+            // before on this machine comes back from the cache as native object
+            // code and skips straight to the JIT link.
+            auto& timings = llvmEngine.engine.compilePerformanceTimes;
+            std::vector<std::string> objects;
+            bool loadedFromCache = false;
 
-            if (! (loadedFromCache || codeGen.generate()))
+            if (cache != nullptr)
             {
-                CMAJ_ASSERT_FALSE;
+                auto pc = timings.getCounter ("link/cache");
+                loadedFromCache = loadObjectsFromCache (*cache, cacheKey, stringDictionary, objects);
+                timings.addNote (loadedFromCache ? "cache: hit (" + std::to_string (objects.size()) + " objects, "
+                                                        + choc::text::getByteSizeDescription (getTotalSize (objects)) + ")"
+                                                 : "cache: miss");
+            }
+
+            if (! loadedFromCache)
+            {
+                {
+                    auto pc = timings.getCounter ("link/ir");
+
+                    if (! codeGen.generateIR())
+                        CMAJ_ASSERT_FALSE;
+                }
+
+                {
+                    auto pc = timings.getCounter ("link/optimise");
+                    codeGen.optimise();
+                }
+
+                {
+                    auto pc = timings.getCounter ("link/codegen");
+                    objects = codeGen.emitObjectCode (llvmEngine.getNumCodegenThreads());
+                }
+
+                if (objects.empty())
+                    throwError (Errors::failedToLink ("Native code generation failed"));
+
+                {
+                    std::vector<std::string> sizes;
+
+                    for (auto& o : objects)
+                        sizes.push_back (choc::text::getByteSizeDescription (o.size()));
+
+                    timings.addNote ("codegen: " + std::to_string (objects.size()) + " objects on "
+                                       + std::to_string (llvmEngine.getNumCodegenThreads()) + " threads ("
+                                       + choc::text::joinStrings (sizes, ", ") + ")");
+                }
+
+                // A program bound to native functions is not cached: the
+                // pointers are only meaningful to this process.
+                if (cache != nullptr && codeGen.externalFunctionPointers.empty())
+                {
+                    auto pc = timings.getCounter ("link/cache");
+                    storeObjectsInCache (*cache, cacheKey, stringDictionary, objects);
+                    timings.addNote ("cache: stored " + choc::text::getByteSizeDescription (getTotalSize (objects)));
+                }
             }
 
             nativeTypeLayouts.createLayout = [&codeGen] (const AST::TypeBase& t) { return codeGen.createNativeTypeLayout (t); };
@@ -379,21 +484,25 @@ struct LLVMEngine
 
             initialiseEndpointHandlers (codeGen, llvmEngine.engine.endpointHandles);
 
-            if (cache != nullptr && ! loadedFromCache)
-                codeGen.saveBitcodeToCache (*cache, cacheKey);
+            {
+                auto pc = timings.getCounter ("link/jit");
+                lljit.addExternalFunctionSymbols (codeGen.externalFunctionPointers);
 
-            lljit.addExternalFunctionSymbols (codeGen.externalFunctionPointers);
-            lljit.load (codeGen.takeCompiledModule());
+                for (auto& o : objects)
+                    lljit.addObjectFile (o);
 
-            loadFunction (initialiseFn, LLVMCodeGenerator::getInitFunctionName());
+                lljit.initialise();
 
-            if (isSingleFrameOnly)
-                loadFunction (advanceOneFrameFn, LLVMCodeGenerator::getAdvanceOneFrameFunctionName());
-            else
-                loadFunction (advanceBlockFn, LLVMCodeGenerator::getAdvanceBlockFunctionName());
+                loadFunction (initialiseFn, LLVMCodeGenerator::getInitFunctionName());
 
-            for (auto& e : inputValues)
-                loadFunction (e.setValue, e.setValueFnName);
+                if (isSingleFrameOnly)
+                    loadFunction (advanceOneFrameFn, LLVMCodeGenerator::getAdvanceOneFrameFunctionName());
+                else
+                    loadFunction (advanceBlockFn, LLVMCodeGenerator::getAdvanceBlockFunctionName());
+
+                for (auto& e : inputValues)
+                    loadFunction (e.setValue, e.setValueFnName);
+            }
         }
 
         //==============================================================================
@@ -461,21 +570,142 @@ struct LLVMEngine
         std::vector<OutputValueEndpoint>  outputValues;
         std::vector<OutputEventEndpoint>  outputEvents;
 
-        static bool loadFromCache (LLVMCodeGenerator& codeGen, CacheDatabaseInterface* cache, const char* key)
-        {
-            if (cache != nullptr)
-            {
-                if (auto cachedSize = cache->reload (key, nullptr, 0))
-                {
-                    std::vector<char> loaded;
-                    loaded.resize (static_cast<size_t> (cachedSize));
+        //==============================================================================
+        // A cache entry is the linked program's native object code, one object
+        // per codegen part, with the string dictionary it was built with:
+        //
+        //   "CMJO", u32 version, u32 dictionary size, dictionary,
+        //   u32 part count, then per part: u32 size, object file
+        //
+        // The key names the target and CPU (getCacheTargetDescription), so an
+        // entry is only ever offered to the machine type that built it.
+        static constexpr const char* cacheEntryMagic = "CMJO";
+        static constexpr uint32_t cacheEntryVersion = 1;
 
-                    if (cache->reload (key, loaded.data(), cachedSize) == cachedSize)
-                        return codeGen.generateFromBitcode (loaded);
+        static size_t getTotalSize (const std::vector<std::string>& objects)
+        {
+            size_t total = 0;
+
+            for (auto& o : objects)
+                total += o.size();
+
+            return total;
+        }
+
+        static void storeObjectsInCache (CacheDatabaseInterface& cache, const char* key,
+                                         const choc::value::SimpleStringDictionary& dictionary,
+                                         const std::vector<std::string>& objects)
+        {
+            std::string entry;
+
+            auto writeU32 = [&] (uint32_t v)
+            {
+                char bytes[sizeof (uint32_t)];
+                choc::memory::writeLittleEndian (bytes, v);
+                entry.append (bytes, sizeof (bytes));
+            };
+
+            entry.append (cacheEntryMagic, 4);
+            writeU32 (cacheEntryVersion);
+            writeU32 (static_cast<uint32_t> (dictionary.getRawDataSize()));
+            entry.append (dictionary.getRawData(), dictionary.getRawDataSize());
+            writeU32 (static_cast<uint32_t> (objects.size()));
+
+            for (auto& o : objects)
+            {
+                writeU32 (static_cast<uint32_t> (o.size()));
+                entry.append (o);
+            }
+
+            cache.store (key, entry.data(), entry.size());
+        }
+
+        /// Returns false (and touches nothing) for a missing, truncated or
+        /// foreign entry: anything that is not a well-formed set of object
+        /// files for this machine is a miss, and the program is rebuilt.
+        static bool loadObjectsFromCache (CacheDatabaseInterface& cache, const char* key,
+                                          choc::value::SimpleStringDictionary& dictionary,
+                                          std::vector<std::string>& objects)
+        {
+            auto size = cache.reload (key, nullptr, 0);
+
+            if (size == 0)
+                return false;
+
+            std::string entry;
+            entry.resize (static_cast<size_t> (size));
+
+            if (cache.reload (key, entry.data(), size) != size)
+                return false;
+
+            size_t pos = 0;
+
+            auto readU32 = [&] (uint32_t& v)
+            {
+                if (pos + sizeof (uint32_t) > entry.size())
+                    return false;
+
+                v = choc::memory::readLittleEndian<uint32_t> (entry.data() + pos);
+                pos += sizeof (uint32_t);
+                return true;
+            };
+
+            auto readBlock = [&] (std::string_view& v)
+            {
+                uint32_t n = 0;
+
+                if (! readU32 (n) || pos + n > entry.size())
+                    return false;
+
+                v = { entry.data() + pos, n };
+                pos += n;
+                return true;
+            };
+
+            if (entry.size() < 4 || entry.compare (0, 4, cacheEntryMagic) != 0)
+                return false;
+
+            pos = 4;
+            uint32_t version = 0, numParts = 0;
+            std::string_view dictionaryData;
+
+            if (! (readU32 (version) && version == cacheEntryVersion
+                    && readBlock (dictionaryData)
+                    && readU32 (numParts) && numParts > 0))
+                return false;
+
+            std::vector<std::string> parts;
+
+            for (uint32_t i = 0; i < numParts; ++i)
+            {
+                std::string_view o;
+
+                if (! readBlock (o))
+                    return false;
+
+                parts.emplace_back (o);
+            }
+
+            if (pos != entry.size())
+                return false;
+
+            // Every part must at least parse as an object file before anything
+            // is handed to the JIT.
+            for (auto& o : parts)
+            {
+                auto buffer = ::llvm::MemoryBuffer::getMemBuffer ({ o.data(), o.size() }, {}, false);
+                auto object = ::llvm::object::ObjectFile::createObjectFile (buffer->getMemBufferRef());
+
+                if (! object)
+                {
+                    ::llvm::consumeError (object.takeError());
+                    return false;
                 }
             }
 
-            return false;
+            dictionary.setRawData (dictionaryData.data(), dictionaryData.size());
+            objects = std::move (parts);
+            return true;
         }
 
         //==============================================================================

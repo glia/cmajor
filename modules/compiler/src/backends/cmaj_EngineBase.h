@@ -237,10 +237,11 @@ struct EngineBase  : public choc::com::ObjectWithAtomicRefCount<EngineInterface,
 
         // The target is part of the key, and visible in it: a universal
         // binary's x86_64 and arm64 slices share one cache folder, and the
-        // bitcode an entry holds carries its target's data layout, so an
-        // entry from one slice must never be a hit for the other.
+        // code an entry holds is built for one target and CPU, so an entry
+        // from one must never be a hit for another.
         auto target = Implementation::getCacheTargetDescription();
         hash.addInput (target);
+        hash.addInput (Implementation::getCacheTargetFeatures());
 
         if (target.empty())
             return std::string (mainProcessor->getName()) + "_" + choc::text::createHexString (hash.getHash());

@@ -112,6 +112,7 @@ cmaj server [opts] dir      Run cmaj as an http service, serving the patches wit
 
     --address=<addr>:<port> Serve from the specified address, defaults to 127.0.0.1:51000
     --timeoutMs=<ms>        Alters the client timeout time, defaults to 5000ms
+    --codegen-threads=<n>   Number of threads for native code generation (default: cores, up to 8)
 
     The audio device options listed above for "play" can also be used here.
 
@@ -229,6 +230,9 @@ static choc::value::Value parseEngineArgs (choc::ArgumentList& args)
 
     if (auto worker = args.removeValueFor ("--worker"))
         engineOptions.addMember ("worker", *worker);
+
+    if (auto threads = args.removeIntValue<int32_t> ("--codegen-threads"))
+        engineOptions.addMember ("codegenThreads", *threads);
 
     if (auto overrideCompiler = args.removeValueFor ("--overrideCompiler"))
         engineOptions.addMember ("overrideCompiler", *overrideCompiler);

@@ -76,6 +76,12 @@ struct LLVMCodeGenerator
 
     bool generate()
     {
+        return generateIR() && optimise();
+    }
+
+    /// Emits the program into the module as unoptimised IR.
+    bool generateIR()
+    {
         CodeGenerator<LLVMCodeGenerator> codeGen (*this, program.getMainProcessor());
         codeGenerator = codeGen;
 
@@ -95,73 +101,96 @@ struct LLVMCodeGenerator
        #endif
 
         dumpDebugPrintout ("Pre optimisation", false);
-        applyOptimisationPasses();
-        dumpDebugPrintout ("Post optimisation");
         codeGenerator = nullptr;
         return true;
     }
 
-    bool generateFromBitcode (choc::span<char> bitcode)
+    /// Runs the optimisation pipeline over the IR that generateIR() emitted.
+    bool optimise()
     {
-        reloadDictionary (bitcode);
-        auto buffer = ::llvm::MemoryBuffer::getMemBuffer ({ bitcode.begin(), bitcode.size() }, {}, false);
-
-        if (auto result = ::llvm::parseBitcodeFile (buffer->getMemBufferRef(), *context))
-        {
-            // Bitcode from a cache shared with another architecture (a
-            // universal binary's other slice) carries that target's data
-            // layout; adding it to this JIT would abort, so treat it as a miss.
-            if (auto nativeMachine = getNativeTargetMachine())
-            {
-                if (result.get()->getDataLayoutStr() != nativeMachine->createDataLayout().getStringRepresentation())
-                    return false;
-            }
-
-            targetModule = std::move (result.get());
-            dumpDebugPrintout ("From bitcode", true);
-            return true;
-        }
-
-        return false;
-    }
-
-    bool reloadDictionary (choc::span<char>& bitcode)
-    {
-        size_t totalDictionarySize = sizeof (uint32_t);
-
-        if (bitcode.size() < totalDictionarySize)
-            return false;
-
-        if (auto dictionaryDataSize = choc::memory::readLittleEndian<uint32_t> (bitcode.data()))
-        {
-            totalDictionarySize += dictionaryDataSize;
-
-            if (bitcode.size() < totalDictionarySize)
-                return false;
-
-            stringDictionary.setRawData (bitcode.data() + sizeof (uint32_t), dictionaryDataSize);
-        }
-
-        bitcode = { bitcode.begin() + totalDictionarySize, bitcode.end() };
+        applyOptimisationPasses();
+        dumpDebugPrintout ("Post optimisation");
         return true;
     }
 
-    void saveBitcodeToCache (CacheDatabaseInterface& cache, const char* key)
+    /// Compiles the optimised module to native object code.
+    ///
+    /// With more than one part, the module is split and the parts are compiled
+    /// on parallel threads; they link back into one program when every object
+    /// is added to the same JIT (see LLJITHolder::addObjectFile). Parts that
+    /// end up with no definitions are dropped, so the result may hold fewer
+    /// objects than numParts. An empty result means a part failed to compile.
+    std::vector<std::string> emitObjectCode (unsigned numParts)
     {
-        ::llvm::SmallVector<char, 64> bitcode;
+        CMAJ_ASSERT (targetModule != nullptr);
 
+        if (numParts <= 1)
         {
-            ::llvm::raw_svector_ostream s (bitcode);
-
-            char dictionarySize[sizeof (uint32_t)];
-            choc::memory::writeLittleEndian (dictionarySize, static_cast<uint32_t> (stringDictionary.getRawDataSize()));
-            s.write (dictionarySize, sizeof (dictionarySize));
-            s.write (stringDictionary.getRawData(), stringDictionary.getRawDataSize());
-
-            ::llvm::WriteBitcodeToFile (*targetModule, s);
+            auto targetMachine = getNativeTargetMachine();
+            return { emitMachineCode (*targetMachine, *targetModule, true) };
         }
 
-        cache.store (key, bitcode.data(), bitcode.size());
+        // Each part is round-tripped through bitcode so that it can be parsed
+        // into, and compiled from, its own LLVMContext: a context can only be
+        // used by one thread at a time. Round-robin keeps the parts populated
+        // whatever the names hash to.
+        std::vector<std::string> partBitcode;
+
+        ::llvm::SplitModule (*targetModule, numParts, [&] (std::unique_ptr<::llvm::Module> part)
+        {
+            if (! hasDefinitions (*part))
+                return;
+
+            ::llvm::SmallVector<char, 0> bitcode;
+            ::llvm::raw_svector_ostream s (bitcode);
+            ::llvm::WriteBitcodeToFile (*part, s);
+            partBitcode.emplace_back (bitcode.begin(), bitcode.end());
+        }, false, true);
+
+        std::vector<std::string> objects (partBitcode.size());
+        std::vector<std::thread> threads;
+        threads.reserve (partBitcode.size());
+
+        for (size_t i = 0; i < partBitcode.size(); ++i)
+        {
+            threads.emplace_back ([this, i, &partBitcode, &objects]
+            {
+                ::llvm::LLVMContext partContext;
+                auto buffer = ::llvm::MemoryBuffer::getMemBuffer ({ partBitcode[i].data(), partBitcode[i].size() }, {}, false);
+
+                if (auto part = ::llvm::parseBitcodeFile (buffer->getMemBufferRef(), partContext))
+                {
+                    auto targetMachine = getNativeTargetMachine();
+                    objects[i] = emitMachineCode (*targetMachine, **part, true);
+                }
+                else
+                {
+                    ::llvm::consumeError (part.takeError());
+                }
+            });
+        }
+
+        for (auto& t : threads)
+            t.join();
+
+        for (auto& o : objects)
+            if (o.empty())
+                return {};
+
+        return objects;
+    }
+
+    static bool hasDefinitions (const ::llvm::Module& module)
+    {
+        for (auto& f : module)
+            if (! f.isDeclaration())
+                return true;
+
+        for (auto& g : module.globals())
+            if (! g.isDeclaration())
+                return true;
+
+        return false;
     }
 
     void dumpDebugPrintout (const char* description, bool includeAssembly = true)
@@ -177,12 +206,6 @@ struct LLVMCodeGenerator
             if (includeAssembly)
                 std::cout << std::endl << printAssembly() << std::endl;
         }
-    }
-
-    ::llvm::orc::ThreadSafeModule takeCompiledModule()
-    {
-        CMAJ_ASSERT (targetModule != nullptr);
-        return { std::move (targetModule), std::move (context) };
     }
 
     size_t getStateSize()   { return (getTypeSize (*stateStruct) + 7u) & ~7u; }
@@ -355,10 +378,16 @@ struct LLVMCodeGenerator
 
     std::string printAssembly (::llvm::TargetMachine& targetMachine, bool generateObjectCode)
     {
+        return emitMachineCode (targetMachine, *targetModule, generateObjectCode);
+    }
+
+    /// Runs the back-end over a module, producing an object file or an assembly listing.
+    std::string emitMachineCode (::llvm::TargetMachine& targetMachine, ::llvm::Module& module, bool generateObjectCode) const
+    {
         // llc still uses the legacy passes for printing assembly - is there not a better way yet?
         // Also used in LLVMTargetMachineEmit
 
-        ::llvm::SmallVector<char, 100000> result;
+        ::llvm::SmallVector<char, 0> result;
         ::llvm::raw_svector_ostream ostream (result);
 
         targetMachine.setOptLevel (getCodeGenOptLevel (buildSettings.getOptimisationLevel()));
@@ -372,7 +401,7 @@ struct LLVMCodeGenerator
                                            generateObjectCode ? ::llvm::CodeGenFileType::ObjectFile
                                                               : ::llvm::CodeGenFileType::AssemblyFile);
 
-        passManager.run (*targetModule);
+        passManager.run (module);
 
         return std::string (result.begin(), result.end());
     }

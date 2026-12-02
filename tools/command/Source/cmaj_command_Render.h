@@ -23,6 +23,7 @@
 #include "choc/audio/io/choc_RenderingAudioMIDIPlayer.h"
 #include "../../../modules/playback/include/cmaj_PatchPlayer.h"
 #include "../../../modules/playback/include/cmaj_AudioFileUtils.h"
+#include "cmajor/helpers/cmaj_FileBasedCacheDatabase.h"
 
 //==============================================================================
 struct RenderOptions
@@ -55,6 +56,11 @@ struct RenderOptions
         if (auto blockSize = args.removeIntValue<uint32_t> ("--blockSize"))
             audioOptions.blockSize = *blockSize;
 
+        printTimings = args.removeIfFound ("--timings");
+
+        if (auto dir = args.removeValueFor ("--cacheDir"))
+            cacheDir = *dir;
+
         if (audioOptions.blockSize == 0)
             audioOptions.blockSize = 512;
 
@@ -71,6 +77,10 @@ struct RenderOptions
     std::string patchFile, inputAudioFile, inputMIDIFile, outputAudioFile;
     choc::audio::io::AudioDeviceOptions audioOptions;
     uint64_t framesToRender = 0;
+    /// --timings prints the engine's build log (phase timings) after the load
+    bool printTimings = false;
+    /// --cacheDir=<folder> uses an on-disk JIT cache, as a plugin host would
+    std::string cacheDir;
 };
 
 
@@ -161,8 +171,23 @@ struct RenderState
                 throw std::runtime_error (s.messageList.toString());
         };
 
+        if (! options.cacheDir.empty())
+        {
+            std::filesystem::create_directories (options.cacheDir);
+            patchPlayer.patch.cache = choc::com::create<cmaj::FileBasedCacheDatabase> (std::filesystem::path (options.cacheDir), (size_t) 100);
+        }
+
+        auto loadStart = std::chrono::steady_clock::now();
+
         if (! patchPlayer.loadPatch (options.patchFile, true))
             throw std::runtime_error ("Could not load patch");
+
+        if (options.printTimings)
+        {
+            auto loadTime = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - loadStart).count();
+            std::cout << "Load time: " << choc::text::floatToString (loadTime, 1) << " ms" << std::endl
+                      << patchPlayer.patch.getLastBuildLog() << std::endl;
+        }
 
         stopped = false;
         patchPlayer.startPlayback();
