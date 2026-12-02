@@ -54,6 +54,8 @@
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Bitcode/BitcodeReader.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Object/ObjectFile.h"
+#include "llvm/Transforms/Utils/SplitModule.h"
 
 #include "choc/platform/choc_ReenableAllWarnings.h"
 #include "choc/memory/choc_AlignedMemoryBlock.h"
@@ -246,12 +248,21 @@ struct LLJITHolder
         CMAJ_ASSERT_FALSE;
     }
 
-    void load (::llvm::orc::ThreadSafeModule&& module)
+    /// Adds an object file (one part of LLVMCodeGenerator::emitObjectCode) to
+    /// the JIT. Objects added to the same JIT link against each other, and are
+    /// linked lazily, on the first lookup.
+    void addObjectFile (const std::string& objectCode)
     {
-        auto err = lljit->addIRModule (std::move (module));
-        CMAJ_ASSERT (! err);
-        err = lljit->initialize (lljit->getMainJITDylib());
-        CMAJ_ASSERT (! err);
+        auto buffer = ::llvm::MemoryBuffer::getMemBufferCopy ({ objectCode.data(), objectCode.size() }, "cmajor");
+
+        if (auto err = lljit->addObjectFile (std::move (buffer)))
+            throwError (Errors::failedToJit (toString (std::move (err))));
+    }
+
+    void initialise()
+    {
+        if (auto err = lljit->initialize (lljit->getMainJITDylib()))
+            throwError (Errors::failedToJit (toString (std::move (err))));
     }
 
     void addExternalFunctionSymbols (const std::unordered_map<std::string, void*>& functionPointers)
@@ -320,15 +331,56 @@ struct LLVMEngine
 
     EngineBase<LLVMEngine>& engine;
 
-    static std::string getEngineVersion()   { return "llvm1"; }
+    // Bumped whenever the cache entry layout changes (see LinkedCode::storeObjectsInCache)
+    static std::string getEngineVersion()   { return "llvm2"; }
 
-    /// `arch-vendor-os` of the process the JIT runs in (no OS version, so a
-    /// system update does not discard the cache). See EngineBase::getCacheKey.
+    /// `arch-vendor-os-cpu` of the process the JIT runs in (no OS version, so a
+    /// system update does not discard the cache). A cache entry holds native
+    /// object code built for the CPU it was compiled on, so the CPU is part of
+    /// the name and its feature set part of the hash (getCacheTargetFeatures).
+    /// See EngineBase::getCacheKey.
     static std::string getCacheTargetDescription()
     {
         const ::llvm::Triple triple { ::llvm::sys::getProcessTriple() };
+        auto cpu = ::llvm::sys::getHostCPUName().str();
+
+        if (cpu.empty())
+            cpu = "generic";
+
+        // The key's own separators are '-' and '_'
+        for (auto& c : cpu)
+            if (c == '-' || c == '_')
+                c = '.';
+
         return triple.getArchName().str() + "-" + triple.getVendorName().str() + "-"
-                 + std::string (::llvm::Triple::getOSTypeName (triple.getOS()));
+                 + std::string (::llvm::Triple::getOSTypeName (triple.getOS())) + "-" + cpu;
+    }
+
+    /// The host CPU's feature set, in a stable order, for the cache key's hash.
+    static std::string getCacheTargetFeatures()
+    {
+        std::vector<std::string> features;
+
+        for (auto& f : ::llvm::sys::getHostCPUFeatures())
+            if (f.second)
+                features.push_back (f.first().str());
+
+        std::sort (features.begin(), features.end());
+        return choc::text::joinStrings (features, ",");
+    }
+
+    /// How many threads native codegen may use: the engine option
+    /// "codegenThreads" if given, else the number of cores, capped.
+    unsigned getNumCodegenThreads() const
+    {
+        auto& options = engine.options;
+
+        if (options.isObject() && options.hasObjectMember ("codegenThreads"))
+            if (auto n = options["codegenThreads"].getWithDefault<int64_t> (0); n > 0)
+                return static_cast<unsigned> (n);
+
+        auto cores = std::thread::hardware_concurrency();
+        return cores == 0 ? 1u : std::min (cores, 8u);
     }
 
     static constexpr bool canUseForwardBranches = true;
@@ -341,6 +393,8 @@ struct LLVMEngine
     using AdvanceOneFrameFn  = void(*)(void*, void*);
     using AdvanceBlockFn     = void(*)(void*, void*, uint32_t);
     using SetValueRampFn     = void(*)(void*, const void*, uint32_t);
+    using AdvanceBlockWithTangentsFn    = void(*)(void*, void**, void*, void**, uint32_t);
+    using AdvanceOneFrameWithTangentsFn = void(*)(void*, void**, void*, void**);
 
     //==============================================================================
     struct LinkedCode
@@ -360,11 +414,64 @@ struct LLVMEngine
 
             codeGen.addNativeOverriddenFunctions (llvmEngine.engine.program->externalFunctionManager);
 
-            bool loadedFromCache = loadFromCache (codeGen, cache, cacheKey);
+            // The link is reported in phases ("link/..."), so a host can show
+            // where a slow load spent its time. A program that has been built
+            // before on this machine comes back from the cache as native object
+            // code and skips straight to the JIT link.
+            auto& timings = llvmEngine.engine.compilePerformanceTimes;
+            std::vector<std::string> objects;
+            bool loadedFromCache = false;
 
-            if (! (loadedFromCache || codeGen.generate()))
+            if (cache != nullptr)
             {
-                CMAJ_ASSERT_FALSE;
+                auto pc = timings.getCounter ("link/cache");
+                loadedFromCache = loadObjectsFromCache (*cache, cacheKey, stringDictionary, objects);
+                timings.addNote (loadedFromCache ? "cache: hit (" + std::to_string (objects.size()) + " objects, "
+                                                        + choc::text::getByteSizeDescription (getTotalSize (objects)) + ")"
+                                                 : "cache: miss");
+            }
+
+            if (! loadedFromCache)
+            {
+                {
+                    auto pc = timings.getCounter ("link/ir");
+
+                    if (! codeGen.generateIR())
+                        CMAJ_ASSERT_FALSE;
+                }
+
+                {
+                    auto pc = timings.getCounter ("link/optimise");
+                    codeGen.optimise();
+                }
+
+                {
+                    auto pc = timings.getCounter ("link/codegen");
+                    objects = codeGen.emitObjectCode (llvmEngine.getNumCodegenThreads());
+                }
+
+                if (objects.empty())
+                    throwError (Errors::failedToLink ("Native code generation failed"));
+
+                {
+                    std::vector<std::string> sizes;
+
+                    for (auto& o : objects)
+                        sizes.push_back (choc::text::getByteSizeDescription (o.size()));
+
+                    timings.addNote ("codegen: " + std::to_string (objects.size()) + " objects on "
+                                       + std::to_string (llvmEngine.getNumCodegenThreads()) + " threads ("
+                                       + choc::text::joinStrings (sizes, ", ") + ")");
+                }
+
+                // A program bound to native functions is not cached: the
+                // pointers are only meaningful to this process.
+                if (cache != nullptr && codeGen.externalFunctionPointers.empty())
+                {
+                    auto pc = timings.getCounter ("link/cache");
+                    storeObjectsInCache (*cache, cacheKey, stringDictionary, objects);
+                    timings.addNote ("cache: stored " + choc::text::getByteSizeDescription (getTotalSize (objects)));
+                }
             }
 
             nativeTypeLayouts.createLayout = [&codeGen] (const AST::TypeBase& t) { return codeGen.createNativeTypeLayout (t); };
@@ -379,21 +486,35 @@ struct LLVMEngine
 
             initialiseEndpointHandlers (codeGen, llvmEngine.engine.endpointHandles);
 
-            if (cache != nullptr && ! loadedFromCache)
-                codeGen.saveBitcodeToCache (*cache, cacheKey);
+            {
+                auto pc = timings.getCounter ("link/jit");
+                lljit.addExternalFunctionSymbols (codeGen.externalFunctionPointers);
 
-            lljit.addExternalFunctionSymbols (codeGen.externalFunctionPointers);
-            lljit.load (codeGen.takeCompiledModule());
+                for (auto& o : objects)
+                    lljit.addObjectFile (o);
 
-            loadFunction (initialiseFn, LLVMCodeGenerator::getInitFunctionName());
+                lljit.initialise();
 
-            if (isSingleFrameOnly)
-                loadFunction (advanceOneFrameFn, LLVMCodeGenerator::getAdvanceOneFrameFunctionName());
-            else
-                loadFunction (advanceBlockFn, LLVMCodeGenerator::getAdvanceBlockFunctionName());
+                loadFunction (initialiseFn, LLVMCodeGenerator::getInitFunctionName());
 
-            for (auto& e : inputValues)
-                loadFunction (e.setValue, e.setValueFnName);
+                if (isSingleFrameOnly)
+                    loadFunction (advanceOneFrameFn, LLVMCodeGenerator::getAdvanceOneFrameFunctionName());
+                else
+                    loadFunction (advanceBlockFn, LLVMCodeGenerator::getAdvanceBlockFunctionName());
+
+                tangentWidth = llvmEngine.engine.buildSettings.getTangentWidth();
+
+                if (tangentWidth > 0)
+                {
+                    if (isSingleFrameOnly)
+                        loadFunction (advanceOneFrameWithTangentsFn, LLVMCodeGenerator::getAdvanceWithTangentsFunctionName());
+                    else
+                        loadFunction (advanceBlockWithTangentsFn, LLVMCodeGenerator::getAdvanceWithTangentsFunctionName());
+                }
+
+                for (auto& e : inputValues)
+                    loadFunction (e.setValue, e.setValueFnName);
+            }
         }
 
         //==============================================================================
@@ -408,6 +529,11 @@ struct LLVMEngine
         InitialiseFn        initialiseFn = {};
         AdvanceOneFrameFn   advanceOneFrameFn = {};
         AdvanceBlockFn      advanceBlockFn = {};
+
+        // Tangent lanes (see LLVMCodeGenerator::createTangentFunction)
+        uint32_t tangentWidth = 0;
+        AdvanceBlockWithTangentsFn    advanceBlockWithTangentsFn = {};
+        AdvanceOneFrameWithTangentsFn advanceOneFrameWithTangentsFn = {};
 
         //==============================================================================
         struct InputStreamEndpoint
@@ -424,6 +550,63 @@ struct LLVMEngine
             ptr<const NativeTypeLayout> layout;
             std::string setValueFnName;
             SetValueRampFn setValue = {};
+
+            // Where the endpoint's current value sits in the state block, and its
+            // scalar type, so a tangent lane can be seeded on it (see seedTangent).
+            // canSeed is false when the value is not a float scalar.
+            size_t stateOffset = 0;
+            bool canSeed = false, isFloat64 = false;
+
+            // Where the endpoint's ramp counter (frames still to go) and its
+            // per-frame increment sit, when the value is one the program ramps:
+            // delivering a seed must leave a ramp that moves the knob alone
+            // (see JITInstance::deliverPendingSeeds).
+            size_t rampFramesOffset = 0;
+            bool hasRampFrames = false;
+            size_t rampIncrementOffset = 0;
+
+            // What the endpoint's annotation says about where the value may go,
+            // which decides where delivering a seed may put it (see
+            // JITInstance::getNeighbourForSeed): the declared range, whether the
+            // value is one of a set of choices rather than a quantity (`discrete`,
+            // `boolean` or a `text` list of options), and whether it moves in
+            // whole-number steps.
+            bool hasMinimum = false, hasMaximum = false;
+            double minimum = 0, maximum = 0;
+            bool isChoice = false, hasWholeNumberStep = false;
+
+            void readRange (const choc::value::ValueView& annotation)
+            {
+                if (! annotation.isObject())
+                    return;
+
+                const auto readNumber = [&] (const char* name, double& result)
+                {
+                    if (! annotation.hasObjectMember (name))
+                        return false;
+
+                    auto v = annotation[name];
+
+                    if (! (v.isInt() || v.isFloat()))
+                        return false;
+
+                    result = v.getWithDefault<double> (0);
+                    return std::isfinite (result);
+                };
+
+                const auto isTrue = [&] (const char* name)
+                {
+                    return annotation.hasObjectMember (name) && annotation[name].isBool() && annotation[name].getBool();
+                };
+
+                hasMinimum = readNumber ("min", minimum);
+                hasMaximum = readNumber ("max", maximum);
+                isChoice = isTrue ("discrete") || isTrue ("boolean")
+                            || (annotation.hasObjectMember ("text") && annotation["text"].isString());
+
+                double step = 0;
+                hasWholeNumberStep = readNumber ("step", step) && step >= 1.0 && step == std::floor (step);
+            }
         };
 
         struct OutputStreamEndpoint
@@ -461,21 +644,142 @@ struct LLVMEngine
         std::vector<OutputValueEndpoint>  outputValues;
         std::vector<OutputEventEndpoint>  outputEvents;
 
-        static bool loadFromCache (LLVMCodeGenerator& codeGen, CacheDatabaseInterface* cache, const char* key)
-        {
-            if (cache != nullptr)
-            {
-                if (auto cachedSize = cache->reload (key, nullptr, 0))
-                {
-                    std::vector<char> loaded;
-                    loaded.resize (static_cast<size_t> (cachedSize));
+        //==============================================================================
+        // A cache entry is the linked program's native object code, one object
+        // per codegen part, with the string dictionary it was built with:
+        //
+        //   "CMJO", u32 version, u32 dictionary size, dictionary,
+        //   u32 part count, then per part: u32 size, object file
+        //
+        // The key names the target and CPU (getCacheTargetDescription), so an
+        // entry is only ever offered to the machine type that built it.
+        static constexpr const char* cacheEntryMagic = "CMJO";
+        static constexpr uint32_t cacheEntryVersion = 1;
 
-                    if (cache->reload (key, loaded.data(), cachedSize) == cachedSize)
-                        return codeGen.generateFromBitcode (loaded);
+        static size_t getTotalSize (const std::vector<std::string>& objects)
+        {
+            size_t total = 0;
+
+            for (auto& o : objects)
+                total += o.size();
+
+            return total;
+        }
+
+        static void storeObjectsInCache (CacheDatabaseInterface& cache, const char* key,
+                                         const choc::value::SimpleStringDictionary& dictionary,
+                                         const std::vector<std::string>& objects)
+        {
+            std::string entry;
+
+            auto writeU32 = [&] (uint32_t v)
+            {
+                char bytes[sizeof (uint32_t)];
+                choc::memory::writeLittleEndian (bytes, v);
+                entry.append (bytes, sizeof (bytes));
+            };
+
+            entry.append (cacheEntryMagic, 4);
+            writeU32 (cacheEntryVersion);
+            writeU32 (static_cast<uint32_t> (dictionary.getRawDataSize()));
+            entry.append (dictionary.getRawData(), dictionary.getRawDataSize());
+            writeU32 (static_cast<uint32_t> (objects.size()));
+
+            for (auto& o : objects)
+            {
+                writeU32 (static_cast<uint32_t> (o.size()));
+                entry.append (o);
+            }
+
+            cache.store (key, entry.data(), entry.size());
+        }
+
+        /// Returns false (and touches nothing) for a missing, truncated or
+        /// foreign entry: anything that is not a well-formed set of object
+        /// files for this machine is a miss, and the program is rebuilt.
+        static bool loadObjectsFromCache (CacheDatabaseInterface& cache, const char* key,
+                                          choc::value::SimpleStringDictionary& dictionary,
+                                          std::vector<std::string>& objects)
+        {
+            auto size = cache.reload (key, nullptr, 0);
+
+            if (size == 0)
+                return false;
+
+            std::string entry;
+            entry.resize (static_cast<size_t> (size));
+
+            if (cache.reload (key, entry.data(), size) != size)
+                return false;
+
+            size_t pos = 0;
+
+            auto readU32 = [&] (uint32_t& v)
+            {
+                if (pos + sizeof (uint32_t) > entry.size())
+                    return false;
+
+                v = choc::memory::readLittleEndian<uint32_t> (entry.data() + pos);
+                pos += sizeof (uint32_t);
+                return true;
+            };
+
+            auto readBlock = [&] (std::string_view& v)
+            {
+                uint32_t n = 0;
+
+                if (! readU32 (n) || pos + n > entry.size())
+                    return false;
+
+                v = { entry.data() + pos, n };
+                pos += n;
+                return true;
+            };
+
+            if (entry.size() < 4 || entry.compare (0, 4, cacheEntryMagic) != 0)
+                return false;
+
+            pos = 4;
+            uint32_t version = 0, numParts = 0;
+            std::string_view dictionaryData;
+
+            if (! (readU32 (version) && version == cacheEntryVersion
+                    && readBlock (dictionaryData)
+                    && readU32 (numParts) && numParts > 0))
+                return false;
+
+            std::vector<std::string> parts;
+
+            for (uint32_t i = 0; i < numParts; ++i)
+            {
+                std::string_view o;
+
+                if (! readBlock (o))
+                    return false;
+
+                parts.emplace_back (o);
+            }
+
+            if (pos != entry.size())
+                return false;
+
+            // Every part must at least parse as an object file before anything
+            // is handed to the JIT.
+            for (auto& o : parts)
+            {
+                auto buffer = ::llvm::MemoryBuffer::getMemBuffer ({ o.data(), o.size() }, {}, false);
+                auto object = ::llvm::object::ObjectFile::createObjectFile (buffer->getMemBufferRef());
+
+                if (! object)
+                {
+                    ::llvm::consumeError (object.takeError());
+                    return false;
                 }
             }
 
-            return false;
+            dictionary.setRawData (dictionaryData.data(), dictionaryData.size());
+            objects = std::move (parts);
+            return true;
         }
 
         //==============================================================================
@@ -500,11 +804,46 @@ struct LLVMEngine
                     }
                     else if (endpoint.details.isValue())
                     {
+                        auto& valueType = endpoint.endpoint.getSingleDataType();
+                        auto stateMember = StreamUtilities::getValueEndpointStructMemberName (endpointID);
+                        auto isFloatScalar = valueType.isPrimitiveFloat32() || valueType.isPrimitiveFloat64();
+                        auto stateMemberIndex = codeGen.stateStruct->indexOfMember (stateMember);
+                        auto hasStateMember = stateMemberIndex >= 0;
+                        auto stateOffset = hasStateMember ? codeGen.getStructMemberOffset (*codeGen.stateStruct, stateMember) : 0;
+
+                        // A value the program can ramp is held as { value, increment, frames }
+                        // (ValueStreamUtilities::getTypeForValueEndpoint).
+                        size_t rampFramesOffset = 0, rampIncrementOffset = 0;
+                        bool hasRampFrames = false;
+
+                        if (hasStateMember)
+                        {
+                            auto& memberType = codeGen.stateStruct->getMemberType (static_cast<size_t> (stateMemberIndex));
+
+                            if (auto rampStruct = memberType.getAsStructType())
+                            {
+                                if (rampStruct->hasMember (std::string_view ("frames")) && rampStruct->hasMember (std::string_view ("increment")))
+                                {
+                                    rampFramesOffset = stateOffset + codeGen.getStructMemberOffset (*rampStruct, std::string_view ("frames"));
+                                    rampIncrementOffset = stateOffset + codeGen.getStructMemberOffset (*rampStruct, std::string_view ("increment"));
+                                    hasRampFrames = true;
+                                }
+                            }
+                        }
+
                         inputValues.push_back ({ handle,
-                                                 codeGen.getPaddedTypeSize (endpoint.endpoint.getSingleDataType()),
-                                                 nativeTypeLayouts.get (endpoint.endpoint.getSingleDataType()),
+                                                 codeGen.getPaddedTypeSize (valueType),
+                                                 nativeTypeLayouts.get (valueType),
                                                  AST::getSetValueFunctionName (endpoint.endpoint),
-                                                 nullptr });
+                                                 nullptr,
+                                                 stateOffset,
+                                                 isFloatScalar && hasStateMember,
+                                                 valueType.isPrimitiveFloat64(),
+                                                 rampFramesOffset,
+                                                 hasRampFrames,
+                                                 rampIncrementOffset });
+
+                        inputValues.back().readRange (endpoint.details.annotation);
                     }
                     else if (endpoint.details.isEvent())
                     {
@@ -568,6 +907,16 @@ struct LLVMEngine
             CMAJ_ASSERT_FALSE;
         }
 
+        template <typename List>
+        const typename List::value_type* findEndpointInfo (const List& endpoints, EndpointHandle handle) const
+        {
+            for (auto& e : endpoints)
+                if (e.handle == handle)
+                    return std::addressof (e);
+
+            return nullptr;
+        }
+
         template <typename Fn>
         void loadFunction (Fn& f, std::string_view name)
         {
@@ -591,6 +940,26 @@ struct LLVMEngine
             advanceOneFrameFn = code->advanceOneFrameFn;
             advanceBlockFn = code->advanceBlockFn;
 
+            tangentWidth = code->tangentWidth;
+
+            if (tangentWidth > 0)
+            {
+                auto roundUp = [] (size_t n) { return (n + LinkedCode::alignmentBytes - 1) & ~(LinkedCode::alignmentBytes - 1); };
+                tangentStateStride = roundUp (code->stateSize);
+                tangentIOStride = roundUp (code->ioSize);
+                tangentStateMemory.resize (tangentStateStride * tangentWidth);
+                tangentIOMemory.resize (tangentIOStride * tangentWidth);
+
+                for (uint32_t i = 0; i < tangentWidth; ++i)
+                {
+                    tangentStatePointers.push_back (static_cast<uint8_t*> (tangentStateMemory.data()) + i * tangentStateStride);
+                    tangentIOPointers.push_back (static_cast<uint8_t*> (tangentIOMemory.data()) + i * tangentIOStride);
+                }
+
+                seedsToDeliver.reserve (code->inputValues.size());
+                seedDisplacements.resize (code->inputValues.size());
+            }
+
             reset();
         }
 
@@ -606,11 +975,50 @@ struct LLVMEngine
         const int sessionID;
         const double frequency;
 
+        // Tangent lanes: one shadow copy of the state and of the IO block per lane,
+        // laid out back to back and aligned like the originals. Lane i of the
+        // shadow state holds d(state)/d(seed_i); lane i of the shadow IO holds the
+        // block's d(outputs)/d(seed_i). See PerformerInterface::advanceWithTangents.
+        uint32_t tangentWidth = 0;
+        size_t tangentStateStride = 0, tangentIOStride = 0;
+        choc::AlignedMemoryBlock<LinkedCode::alignmentBytes> tangentStateMemory, tangentIOMemory;
+        std::vector<void*> tangentStatePointers, tangentIOPointers;
+
+        // The endpoints seeded since the last advanceWithTangents(): their seeds
+        // are still owed to the program (see deliverPendingSeeds). Each endpoint
+        // appears once, so the capacity reserved in the constructor is never
+        // exceeded and nothing allocates on the calling thread.
+        std::vector<const LinkedCode::InputValueEndpoint*> seedsToDeliver;
+
+        // Where delivering a seed last moved each input value (parallel to
+        // code->inputValues): the bits the host had set and the bits the knob was
+        // sent to. The next seed on a knob that is still where the last one left
+        // it puts back exactly what the host set (see deliverSeed).
+        struct SeedDisplacement
+        {
+            uint64_t original = 0, moved = 0;
+            bool active = false;
+        };
+
+        std::vector<SeedDisplacement> seedDisplacements;
+
         //==============================================================================
         Result reset() noexcept
         {
             stateMemory.clear();
             ioMemory.clear();
+
+            // the lanes describe the state that has just been thrown away, and a
+            // seed not yet delivered was meant for it
+            if (tangentWidth > 0)
+            {
+                tangentStateMemory.clear();
+                tangentIOMemory.clear();
+                seedsToDeliver.clear();
+
+                for (auto& d : seedDisplacements)
+                    d = {};
+            }
 
             int processorID = 0;
             code->initialiseFn (statePointer, &processorID, sessionID, frequency);
@@ -624,6 +1032,286 @@ struct LLVMEngine
                 advanceOneFrameFn (statePointer, ioPointer);
             else
                 advanceBlockFn (statePointer, ioPointer, framesToAdvance);
+        }
+
+        //==============================================================================
+        uint32_t getTangentWidth() const noexcept   { return tangentWidth; }
+
+        Result clearTangents() noexcept
+        {
+            if (tangentWidth == 0)
+                return Result::TangentsNotAvailable;
+
+            tangentStateMemory.clear();
+            tangentIOMemory.clear();
+            seedsToDeliver.clear();
+            return Result::Ok;
+        }
+
+        /// Adds the seed to the lane's copy of the endpoint's value slot. The
+        /// program's own state is not touched here: whatever the seed needs from
+        /// the program happens once, at the next advanceWithTangents(), when the
+        /// order in which the host set, restored and seeded no longer matters.
+        Result seedTangent (uint32_t lane, EndpointHandle handle, double value) noexcept
+        {
+            if (tangentWidth == 0)
+                return Result::TangentsNotAvailable;
+
+            if (lane >= tangentWidth)
+                return Result::InvalidTangentLane;
+
+            auto* info = code->findEndpointInfo (code->inputValues, handle);
+
+            if (info == nullptr || ! info->canSeed)
+                return Result::InvalidEndpointHandle;
+
+            auto* target = static_cast<uint8_t*> (tangentStatePointers[lane]) + info->stateOffset;
+
+            if (info->isFloat64)
+                *reinterpret_cast<double*> (target) += value;
+            else
+                *reinterpret_cast<float*> (target) += static_cast<float> (value);
+
+            if (std::find (seedsToDeliver.begin(), seedsToDeliver.end(), info) == seedsToDeliver.end())
+                seedsToDeliver.push_back (info);
+
+            return Result::Ok;
+        }
+
+        /// Where delivering a seed may send a settled knob: a float next to `v`, or
+        /// `v` itself when there is nowhere sound to go. The move exists to make
+        /// the program see a *changed* value (see deliverPendingSeeds); it must
+        /// not make it see a different *program*.
+        ///
+        ///  - A non-finite value stays (and is not re-sent: a ramp towards
+        ///    infinity computes `inf - inf`).
+        ///  - Zero stays. Programs switch on it (`if (fatigue > 0)`, `amount == 0
+        ///    ? dry : wet`) and no float next to zero is zero.
+        ///  - A choice (an endpoint annotated `discrete`, `boolean` or with a
+        ///    `text` list of options) stays: its value is a label, not a quantity.
+        ///  - Otherwise the lowest mantissa bit is toggled, unless that leaves the
+        ///    range the endpoint declares (`min` / `max`) or lands on zero; then
+        ///    the neighbour on the other side is taken, the one *inside* the
+        ///    range. A knob at the top of its range goes one step down, never one
+        ///    step past the clamp that consumes it. The exception is a knob on a
+        ///    whole number that moves in whole-number steps (a MIDI note at 127):
+        ///    one step inward is a different integer to a program that truncates
+        ///    it, so it stays.
+        template <typename FloatType, typename IntType>
+        static FloatType getNeighbourForSeed (FloatType v, const LinkedCode::InputValueEndpoint& info) noexcept
+        {
+            if (! std::isfinite (v) || v == 0 || info.isChoice)
+                return v;
+
+            const auto toFloat = [] (IntType bits)
+            {
+                FloatType f;
+                memcpy (std::addressof (f), std::addressof (bits), sizeof (f));
+                return f;
+            };
+
+            const auto isInsideRange = [&info] (FloatType f)
+            {
+                return ! ((info.hasMinimum && static_cast<double> (f) < info.minimum)
+                           || (info.hasMaximum && static_cast<double> (f) > info.maximum));
+            };
+
+            const auto isSound = [&] (FloatType candidate)
+            {
+                return std::isfinite (candidate) && candidate != 0
+                        && (isInsideRange (candidate) || ! isInsideRange (v));
+            };
+
+            IntType bits;
+            memcpy (std::addressof (bits), std::addressof (v), sizeof (bits));
+
+            // (sign and magnitude: adding to the bits moves away from zero)
+            const auto toggled = toFloat (bits ^ IntType (1));
+
+            if (isSound (toggled))
+                return toggled;
+
+            if (info.hasWholeNumberStep && v == std::floor (v))
+                return v;
+
+            const auto otherSide = toFloat ((bits & IntType (1)) != 0 ? bits + IntType (1) : bits - IntType (1));
+            return isSound (otherSide) ? otherSide : v;
+        }
+
+        template <typename FloatType, typename IntType>
+        void deliverSeed (const LinkedCode::InputValueEndpoint& info) noexcept
+        {
+            if (info.setValue == nullptr)
+                return;
+
+            FloatType value;
+            memcpy (std::addressof (value), statePointer + info.stateOffset, sizeof (value));
+
+            if (! std::isfinite (value))
+                return;
+
+            auto& displacement = seedDisplacements[static_cast<size_t> (std::addressof (info) - code->inputValues.data())];
+
+            if (info.hasRampFrames)
+            {
+                int32_t frames;
+                memcpy (std::addressof (frames), statePointer + info.rampFramesOffset, sizeof (frames));
+
+                if (frames != 0)
+                {
+                    FloatType increment;
+                    memcpy (std::addressof (increment), statePointer + info.rampIncrementOffset, sizeof (increment));
+
+                    // what the ramp makes of the value on the next frame, in the
+                    // endpoint's own arithmetic (an increment too small to register
+                    // counts as no movement, exactly as it does for the program)
+                    const FloatType next = value + increment;
+
+                    if (! (next == value))
+                    {
+                        displacement.active = false;   // the host has moved the knob itself
+                        return;
+                    }
+                }
+            }
+
+            const auto bitsOf = [] (FloatType f)
+            {
+                IntType bits;
+                memcpy (std::addressof (bits), std::addressof (f), sizeof (bits));
+                return static_cast<uint64_t> (bits);
+            };
+
+            auto target = value;
+
+            if (displacement.active && displacement.moved == bitsOf (value))
+            {
+                // still where the last seed left it: back to what the host set,
+                // bit for bit, so that window after window does not walk the knob
+                const auto original = static_cast<IntType> (displacement.original);
+                memcpy (std::addressof (target), std::addressof (original), sizeof (target));
+                displacement.active = false;
+            }
+            else
+            {
+                target = getNeighbourForSeed<FloatType, IntType> (value, info);
+                displacement = { bitsOf (value), bitsOf (target), bitsOf (target) != bitsOf (value) };
+            }
+
+            // A knob with nowhere to go is re-sent as it is: a one-frame ramp of
+            // zero, which still makes a graph copy the value, and the seed with
+            // it, into the nodes it feeds.
+            info.setValue (statePointer, std::addressof (target), 0);
+        }
+
+        /// Gives the program the seeds placed since the last advanceWithTangents().
+        ///
+        /// Two things stand between a seed in an endpoint's value slot and the
+        /// arithmetic it is meant to reach:
+        ///
+        ///  - A block-processing program copies a value endpoint into the nodes
+        ///    it feeds only on frames where a ramp on it is active.
+        ///
+        ///  - Programs cache what they derive from a knob behind a change test,
+        ///    `if (tau != cachedTau) { cachedTau = tau; coefficient = exp (...); }`.
+        ///    A shadow trainer restores a snapshot of the live program (every
+        ///    cache warm), seeds and advances: the test fails, the coefficient is
+        ///    not recomputed, and its lane stays exactly zero although the output
+        ///    does depend on the knob through it. The derivative that is wanted
+        ///    is the limit of "restore, move the knob by h, advance" as h goes to
+        ///    zero, and in every one of those runs the test fires.
+        ///
+        /// Both are answered by making the seeded endpoint present a *changed*
+        /// value on the first frame. If a ramp that moves the knob is already
+        /// pending (the host has just set it to something new) that is the case
+        /// and nothing is done: re-sending anything would cancel the ramp. If
+        /// the program would see a value bit-identical to the one it saw last
+        /// (the endpoint is settled, or the host re-sent the value it already
+        /// had), the knob is sent to a neighbouring float, a one-frame ramp of
+        /// one unit in the last place. The copy runs, the change test fires, and
+        /// the coefficient is recomputed with the seed in place, at a knob value
+        /// that differs from the host's by the smallest amount the type can
+        /// express. The next seed on the same knob sends it back to the host's
+        /// own bits (the displacement is remembered per endpoint), so a host
+        /// that seeds window after window does not walk the knob away.
+        ///
+        /// Some knobs are not moved (getNeighbourForSeed lists them: zero,
+        /// non-finite values, choices, whole-number steps at the edge of their
+        /// range). Those are re-sent as they are, which does the first job and
+        /// not the second: after a warm restore, a coefficient cached behind a
+        /// change test on such a knob keeps a zero lane.
+        ///
+        /// This runs at the advance rather than in seedTangent() because only
+        /// then is the question "what will the program see next?" settled: a
+        /// host may set after seeding, seed two lanes on one endpoint, or restore
+        /// a snapshot after seeding, and a nudge applied at seed time would be
+        /// cancelled by the first, doubled back by the second and overwritten by
+        /// the third.
+        ///
+        /// What it cannot reach: a cache keyed on something coarser than the
+        /// knob (a float64 knob compared after rounding to float32, an integer
+        /// derived from it). One unit in the last place does not change such a
+        /// key, the program's own derivative there is zero, and the lane says so.
+        void deliverPendingSeeds() noexcept
+        {
+            for (auto* info : seedsToDeliver)
+            {
+                if (info->isFloat64)
+                    deliverSeed<double, uint64_t> (*info);
+                else
+                    deliverSeed<float, uint32_t> (*info);
+            }
+
+            seedsToDeliver.clear();
+        }
+
+        /// Advances the program and its tangent lanes together. The shadow IO is
+        /// cleared first: the derivative accumulates into its output frames the way
+        /// the program accumulates into the real ones, and a lane the host never
+        /// reads must not grow across blocks. Input-stream tangents stay zero.
+        void advanceWithTangents (uint32_t framesToAdvance) noexcept
+        {
+            deliverPendingSeeds();
+            tangentIOMemory.clear();
+
+            if (code->advanceOneFrameWithTangentsFn)
+                code->advanceOneFrameWithTangentsFn (statePointer, tangentStatePointers.data(), ioPointer, tangentIOPointers.data());
+            else
+                code->advanceBlockWithTangentsFn (statePointer, tangentStatePointers.data(), ioPointer, tangentIOPointers.data(), framesToAdvance);
+        }
+
+        Result copyTangentOutputFrames (uint32_t lane, EndpointHandle handle, void* dest, uint32_t numFrames) noexcept
+        {
+            if (tangentWidth == 0)
+                return Result::TangentsNotAvailable;
+
+            if (lane >= tangentWidth)
+                return Result::InvalidTangentLane;
+
+            auto* info = code->findEndpointInfo (code->outputStreams, handle);
+
+            if (info == nullptr)
+                return Result::InvalidEndpointHandle;
+
+            auto* source = static_cast<uint8_t*> (tangentIOPointers[lane]) + info->addressOffset;
+
+            if (info->frameSize == info->frameStride)
+            {
+                memcpy (dest, source, info->frameSize * numFrames);
+            }
+            else
+            {
+                auto d = static_cast<uint8_t*> (dest);
+
+                for (uint32_t i = 0; i < numFrames; ++i)
+                {
+                    info->frameLayout->copyNativeToPacked (d, source);
+                    d += info->frameSize;
+                    source += info->frameStride;
+                }
+            }
+
+            return Result::Ok;
         }
 
         std::function<Result(void*, uint32_t)> createCopyOutputValueFunction (const EndpointInfo& e)
@@ -902,7 +1590,13 @@ std::string generateAssembler (const cmaj::ProgramInterface& p,
                                  false);
 
     if (generator.generate())
+    {
+        // "ir": the optimised module as text, what the back-end is given
+        if (targetFormat == "ir")
+            return generator.printIR();
+
         return generator.printAssembly (*targetMachine, targetFormat == "obj");
+    }
 
     return {};
 }

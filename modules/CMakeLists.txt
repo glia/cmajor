@@ -4,6 +4,8 @@ set_property (GLOBAL PROPERTY CMAJ_MODULE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
 set_property (GLOBAL PROPERTY CMAJ_VERSION ${CMAJ_VERSION})
 set_property (GLOBAL PROPERTY llvm_SOURCE_DIR ${llvm_SOURCE_DIR})
 
+include (${CMAKE_CURRENT_SOURCE_DIR}/cmaj_enzyme.cmake)
+
 # Add choc library once (must be called before any MAKE_CMAJ_LIBRARY calls)
 if (NOT TARGET choc::choc)
     add_subdirectory (${CMAKE_CURRENT_SOURCE_DIR}/../include/choc choc_build)
@@ -433,6 +435,13 @@ function (MAKE_CMAJ_LIBRARY)
         PUBLIC
             ${LLVM_PATH_ROOT}/${LLVM_LIBRARY_DIR}
     )
+
+    # Enzyme autodiff (see cmaj_enzyme.cmake): only the LLVM back-end uses it.
+    if (CMAJ_ENZYME_SOURCE AND CMAJ_ENABLE_PERFORMER_LLVM)
+        CMAJ_ADD_ENZYME_TARGETS (${LLVM_PATH_ROOT} ${LLVM_LIBRARY_DIR})
+        target_link_libraries (${CMAJ_LIBRARY_NAME} PUBLIC cmaj_enzyme)
+        target_compile_definitions (${CMAJ_LIBRARY_NAME} PRIVATE CMAJ_ENABLE_ENZYME=1)
+    endif()
 
     target_link_libraries (${CMAJ_LIBRARY_NAME}
         PRIVATE

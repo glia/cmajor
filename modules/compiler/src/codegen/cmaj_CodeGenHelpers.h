@@ -19,6 +19,7 @@
 #pragma once
 
 #include "choc/text/choc_CodePrinter.h"
+#include <deque>
 #include "choc/platform/choc_HighResolutionSteadyClock.h"
 
 namespace cmaj
@@ -266,7 +267,9 @@ struct CompilePerformanceTimes
         Seconds result;
     };
 
-    std::vector<Category> categories;
+    // A deque, because a counter holds a reference to its category and
+    // sub-phase counters are created while an outer one is live.
+    std::deque<Category> categories;
 
     std::string getResults()
     {
@@ -279,12 +282,29 @@ struct CompilePerformanceTimes
         for (auto& c : categories)
         {
             results.push_back (std::string (c.name) + ": " + choc::text::getDurationDescription (c.result));
-            total += c.result;
+
+            // A sub-phase ("link/codegen") breaks a phase down and is already
+            // counted in its parent, so it stays out of the total.
+            if (c.name.find ('/') == std::string_view::npos)
+                total += c.result;
         }
 
-        return "Total build time: " + choc::text::getDurationDescription (total) + "\n"
-                + choc::text::joinStrings (results, ", ");
+        auto result = "Total build time: " + choc::text::getDurationDescription (total) + "\n"
+                        + choc::text::joinStrings (results, ", ");
+
+        for (auto& n : notes)
+            result += "\n" + n;
+
+        return result;
     }
+
+    /// A line of context for the log, e.g. whether the cache was hit.
+    void addNote (std::string note)
+    {
+        notes.push_back (std::move (note));
+    }
+
+    std::vector<std::string> notes;
 
     struct PerformanceCounter
     {

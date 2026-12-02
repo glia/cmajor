@@ -45,6 +45,7 @@ struct WebAssemblyEngine
 
     static std::string getEngineVersion()   { return std::string ("wasm1"); }
     static std::string getCacheTargetDescription()   { return {}; }
+    static std::string getCacheTargetFeatures()      { return {}; }
 
     struct ExtraEndpointInfo
     {

@@ -24,22 +24,32 @@
 #include "../../../include/cmajor/COM/cmaj_Library.h"
 #include "unit_tests/cmaj_APIUnitTests.h"
 #include "unit_tests/cmaj_PatchHelperUnitTests.h"
+#include "unit_tests/cmaj_BuildCacheUnitTests.h"
 #include "unit_tests/cmaj_GraphvizUnitTests.h"
 #include "unit_tests/cmaj_CLAPPluginUnitTests.h"
 #include "unit_tests/cmaj_LocalFileCacheUnitTests.h"
 #include "unit_tests/cmaj_PerformerStateUnitTests.h"
+#include "unit_tests/cmaj_TangentUnitTests.h"
 
 //==============================================================================
-static void runAllTests (choc::test::TestProgress& progress)
+static void runAllTests (choc::test::TestProgress& progress, bool tangentsOnly)
 {
     /// Add your tests here!
 
+    if (tangentsOnly)
+    {
+        cmaj::tangent_tests::runUnitTests (progress);
+        return;
+    }
+
     cmaj::api_tests::runUnitTests (progress);
     cmaj::patch_helper_tests::runUnitTests (progress);
+    cmaj::build_cache_tests::runUnitTests (progress);
     cmaj::graphviz_tests::runUnitTests (progress);
     cmaj::plugin::clap::test::runUnitTests (progress);
     cmaj::local_file_cache_tests::runUnitTests (progress);
     cmaj::performer_state_tests::runUnitTests (progress);
+    cmaj::tangent_tests::runUnitTests (progress);
     cmaj::runServerUnitTests (progress);
 }
 
@@ -52,10 +62,13 @@ void runUnitTests (choc::ArgumentList& args, const choc::value::Value&, cmaj::Bu
     if (auto it = args.removeIntValue<int> ("--iterations"))
         iterations = *it;
 
+    // --tangents runs only the Tangents category (the Enzyme derivative tests)
+    const bool tangentsOnly = args.removeIfFound ("--tangents");
+
     while (iterations > 0)
     {
         choc::test::TestProgress progress;
-        runAllTests (progress);
+        runAllTests (progress, tangentsOnly);
         progress.printReport();
 
         if (progress.numFails > 0)

@@ -235,12 +235,21 @@ struct EngineBase  : public choc::com::ObjectWithAtomicRefCount<EngineInterface,
         hash.addInput (implementation->getEngineVersion());
         hash.addInput (BuildSettings (buildSettings).setSessionID (0).toJSON());
 
+        // A cache entry holds native code, and for a build with tangent lanes
+        // that includes the derivative. When the way the derivative is produced
+        // changes (an Enzyme patch, the generator's tangent-only code), entries
+        // made before must not be hits, or a fixed compiler would go on running
+        // the old derivative. Plain builds' keys are not affected.
+        if (buildSettings.getTangentWidth() > 0)
+            hash.addInput (std::string ("tangent-codegen-revision-3"));
+
         // The target is part of the key, and visible in it: a universal
         // binary's x86_64 and arm64 slices share one cache folder, and the
-        // bitcode an entry holds carries its target's data layout, so an
-        // entry from one slice must never be a hit for the other.
+        // code an entry holds is built for one target and CPU, so an entry
+        // from one must never be a hit for another.
         auto target = Implementation::getCacheTargetDescription();
         hash.addInput (target);
+        hash.addInput (Implementation::getCacheTargetFeatures());
 
         if (target.empty())
             return std::string (mainProcessor->getName()) + "_" + choc::text::createHexString (hash.getHash());
@@ -577,6 +586,74 @@ struct PerformerBase  : public choc::com::ObjectWithAtomicRefCount<cmaj::Perform
         else
         {
             (void) srcBuffer; (void) bufferSize;
+        }
+    }
+
+    //==============================================================================
+    // Tangent lanes exist only on back-ends whose JIT instance implements them
+    // (the LLVM JIT, through Enzyme: see LLVMEngine::JITInstance). The others
+    // report a width of 0 and TangentsNotAvailable, as the Performer API documents.
+    template <typename T, typename = void>
+    struct JITHasTangents : std::false_type {};
+
+    template <typename T>
+    struct JITHasTangents<T, std::void_t<decltype (std::declval<T&>().getTangentWidth())>> : std::true_type {};
+
+    uint32_t getTangentWidth() override
+    {
+        if constexpr (JITHasTangents<JITInstance>::value)
+            return jit.getTangentWidth();
+        else
+            return 0;
+    }
+
+    Result clearTangents() override
+    {
+        if constexpr (JITHasTangents<JITInstance>::value)
+            return jit.clearTangents();
+        else
+            return Result::TangentsNotAvailable;
+    }
+
+    Result seedTangent (uint32_t lane, EndpointHandle handle, double value) override
+    {
+        if constexpr (JITHasTangents<JITInstance>::value)
+            return jit.seedTangent (lane, handle, value);
+        else
+        {
+            (void) lane; (void) handle; (void) value;
+            return Result::TangentsNotAvailable;
+        }
+    }
+
+    Result advanceWithTangents() override
+    {
+        if constexpr (JITHasTangents<JITInstance>::value)
+        {
+            if (jit.getTangentWidth() == 0)
+                return Result::TangentsNotAvailable;
+
+            jit.advanceWithTangents (numFramesToDo);
+
+            for (auto& e : outputEventHandlers)
+                e->moveOutputEventsToQueue();
+
+            return Result::Ok;
+        }
+        else
+        {
+            return Result::TangentsNotAvailable;
+        }
+    }
+
+    Result copyTangentOutputFrames (uint32_t lane, EndpointHandle handle, void* dest, uint32_t numFramesToCopy) override
+    {
+        if constexpr (JITHasTangents<JITInstance>::value)
+            return jit.copyTangentOutputFrames (lane, handle, dest, numFramesToCopy);
+        else
+        {
+            (void) lane; (void) handle; (void) dest; (void) numFramesToCopy;
+            return Result::TangentsNotAvailable;
         }
     }
 

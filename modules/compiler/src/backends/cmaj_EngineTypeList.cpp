@@ -96,6 +96,7 @@ struct DummyEngineFactory  : public choc::com::ObjectWithAtomicRefCount<EngineFa
 
         static std::string getEngineVersion()   { return "dummy"; }
         static std::string getCacheTargetDescription()   { return {}; }
+        static std::string getCacheTargetFeatures()      { return {}; }
 
         struct LinkedCode { LinkedCode (const DummyEngine&, uint32_t, double, CacheDatabaseInterface*, const char*) {} static constexpr double latency = 0; };
         struct JITInstance { JITInstance (std::shared_ptr<LinkedCode>, int32_t, double) {} };

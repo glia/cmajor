@@ -45,6 +45,10 @@ struct BuildSettings
     std::string  getMainProcessor() const                  { return getWithDefault (mainProcessorMember, ""); }
     double       getTransformTimeout() const               { return getWithDefault (transformTimeoutMember, defaultTransformTimeout); }
 
+    /// The number of forward-mode tangent lanes the LLVM back-end generates next
+    /// to the program (0 = none). See PerformerInterface::advanceWithTangents().
+    uint32_t     getTangentWidth() const                   { return getWithRangeCheck (tangentWidthMember, 0u, 256u, 0u); }
+
     BuildSettings& setMaxFrequency (double f)              { setProperty (maxFrequencyMember, f); return *this; }
     BuildSettings& setFrequency (double f)                 { setProperty (frequencyMember, f); return *this; }
     BuildSettings& setMaxBlockSize (uint32_t size)         { setProperty (maxBlockSizeMember, static_cast<int32_t> (size)); return *this; }
@@ -57,6 +61,7 @@ struct BuildSettings
     BuildSettings& setDebugFlag (bool b)                   { setProperty (debugMember, b); return *this; }
     BuildSettings& setMainProcessor (std::string_view s)   { setProperty (mainProcessorMember, s); return *this; }
     BuildSettings& setTransformTimeout (double f)          { setProperty (transformTimeoutMember, f); return *this; }
+    BuildSettings& setTangentWidth (uint32_t width)        { setProperty (tangentWidthMember, static_cast<int32_t> (width)); return *this; }
 
     void reset()                                           { settings = choc::value::Value(); }
 
@@ -131,6 +136,7 @@ private:
     static constexpr auto debugMember              = "debug";
     static constexpr auto mainProcessorMember      = "mainProcessor";
     static constexpr auto transformTimeoutMember   = "transformTimeout";
+    static constexpr auto tangentWidthMember       = "tangentWidth";
 
     template <typename Type>
     Type getWithDefault (std::string_view name, Type defaultValue) const

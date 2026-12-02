@@ -374,6 +374,19 @@ struct Patch
     /// because if no callback is supplied, no checking will be done.
     std::function<void()> handleInfiniteLoop;
 
+    /// Optional: called on the audio thread at the end of every process call,
+    /// under the renderer swap lock, with the performer that rendered the block.
+    /// A host can take a state snapshot here that is consistent with a block
+    /// boundary (see AudioMIDIPerformer::performer and Performer::getState).
+    /// Keep it short and allocation-free: the audio thread is waiting.
+    std::function<void(AudioMIDIPerformer&)> afterProcessBlock;
+
+    /// The mutex that serialises JIT builds in this process. A host that
+    /// builds an engine of its own from this patch's program (a shadow copy,
+    /// say) must hold it around load() and link(), for the reason given at
+    /// Build::getProcessWideBuildLock().
+    static std::mutex& getProcessWideBuildLock();
+
     LoadParams lastLoadParams;
 
 private:
@@ -515,6 +528,17 @@ struct Patch::ClientEventQueue
     ClientEventQueue (Patch& p) : patch (p)
     {
         cpu.handleCPULevel = [this] (float newLevel) { postCPULevel (newLevel); };
+
+        // Sized once, here, and never reset: VariableSizeFIFO::reset is not
+        // safe against a concurrent push, and pushes come from the audio
+        // thread (levels, CPU), from whichever thread sets a parameter, and,
+        // during a hot swap, from the outgoing renderer that is still
+        // processing. A reset caught mid-push republished the old write
+        // position over the emptied buffer, leaving a zero ("wrap") header at
+        // offset 0 that popAllAvailable followed back to offset 0 forever,
+        // freezing the message thread (Ableton Live, 2026-10-16). Events left
+        // over from a previous renderer are harmless to dispatch.
+        fifo.reset (patch.clientEventQueueSize);
     }
 
     ~ClientEventQueue() { stop(); }
@@ -523,17 +547,29 @@ struct Patch::ClientEventQueue
     {
         dispatchClientEventsCallback.reset();
         clientEventHandlerThread.stop();
+        running = false;
     }
 
+    /// Called for every renderer that is installed, including hot swaps while
+    /// audio is running: it must not disturb a queue that is already live.
     void prepare (double sampleRate)
     {
-        cpu.reset (sampleRate);
-        fifo.reset (patch.clientEventQueueSize);
+        if (sampleRate != preparedSampleRate)
+        {
+            cpu.reset (sampleRate);
+            preparedSampleRate = sampleRate;
+        }
+
+        if (running)
+            return;
+
         dispatchClientEventsCallback = [this] { dispatchClientEvents(); };
         clientEventHandlerThread.start (0, [this]
         {
             choc::messageloop::postMessage ([dispatchEvents = dispatchClientEventsCallback] { dispatchEvents(); });
         });
+
+        running = true;
     }
 
     void postParameterChange (const std::string& endpointID, float value)
@@ -804,6 +840,8 @@ struct Patch::ClientEventQueue
     choc::threading::ThreadSafeFunctor<std::function<void()>> dispatchClientEventsCallback;
     MIDIEvents::SerialisedShortMIDIMessage serialisedMIDIMessage;
     bool triggerDispatchOnEndOfBlock = false;
+    bool running = false;                   // message thread only (prepare/stop)
+    double preparedSampleRate = 0;
     uint32_t framesProcessedInBlock = 0;
 
     CPUMonitor cpu;
@@ -2635,10 +2673,20 @@ inline void Patch::endChunkedProcess()
     clientEventQueue->endOfProcessCallback();
 
     if (processingRenderer != nullptr)
+    {
         processingRenderer->endProcessBlock();
+
+        if (afterProcessBlock && processingRenderer->isPlayable())
+            afterProcessBlock (processingRenderer->getPerformer());
+    }
 
     processingRenderer = nullptr;
     rendererSwapLock.unlock();
+}
+
+inline std::mutex& Patch::getProcessWideBuildLock()
+{
+    return Build::getProcessWideBuildLock();
 }
 
 template <typename RenderIncoming>

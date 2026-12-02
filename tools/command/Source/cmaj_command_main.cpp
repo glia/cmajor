@@ -69,6 +69,7 @@ cmaj <command> [options]    Runs the given command. Options can include the foll
     --debug                 Turn on debug output from the performer
     --sessionID=n           Set the session id to the given value
     --eventBufferSize=n     Set the max number of events per buffer
+    --tangentWidth=n        Link n forward-mode tangent lanes next to the program (LLVM engine, needs Enzyme)
     --engine=<type>         Use the specified engine - e.g. llvm, webview, cpp
                             When using cpp, the additional options --overrideCompiler=<v>,
                             --extraCompileArgs=<v> and --extraLinkerArgs=<v> can be specified to 
@@ -112,6 +113,7 @@ cmaj server [opts] dir      Run cmaj as an http service, serving the patches wit
 
     --address=<addr>:<port> Serve from the specified address, defaults to 127.0.0.1:51000
     --timeoutMs=<ms>        Alters the client timeout time, defaults to 5000ms
+    --codegen-threads=<n>   Number of threads for native code generation (default: cores, up to 8)
 
     The audio device options listed above for "play" can also be used here.
 
@@ -189,6 +191,9 @@ static cmaj::BuildSettings parseBuildArgs (choc::ArgumentList& args)
     if (auto maxStackSize = args.removeIntValue<uint32_t> ("--maxStackSize"))
         buildSettings.setMaxStackSize (*maxStackSize);
 
+    if (auto tangentWidth = args.removeIntValue<uint32_t> ("--tangentWidth"))
+        buildSettings.setTangentWidth (*tangentWidth);
+
     return buildSettings;
 }
 
@@ -229,6 +234,9 @@ static choc::value::Value parseEngineArgs (choc::ArgumentList& args)
 
     if (auto worker = args.removeValueFor ("--worker"))
         engineOptions.addMember ("worker", *worker);
+
+    if (auto threads = args.removeIntValue<int32_t> ("--codegen-threads"))
+        engineOptions.addMember ("codegenThreads", *threads);
 
     if (auto overrideCompiler = args.removeValueFor ("--overrideCompiler"))
         engineOptions.addMember ("overrideCompiler", *overrideCompiler);

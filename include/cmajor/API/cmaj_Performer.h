@@ -202,6 +202,26 @@ struct Performer
     bool restoreState (const std::vector<uint8_t>& state);
 
     //==============================================================================
+    /// The number of tangent (forward-mode derivative) lanes this performer carries,
+    /// or 0. See PerformerInterface::getTangentWidth().
+    uint32_t getTangentWidth() const;
+
+    /// Zeroes every tangent lane. See PerformerInterface::clearTangents().
+    Result clearTangents();
+
+    /// Adds a seed to the tangent of an input value endpoint in a lane.
+    /// See PerformerInterface::seedTangent().
+    Result seedTangent (uint32_t lane, EndpointHandle, double value);
+
+    /// Renders the next block and advances every tangent lane with it.
+    /// See PerformerInterface::advanceWithTangents().
+    Result advanceWithTangents();
+
+    /// Copies the tangent of an output stream for a lane, in the layout of
+    /// copyOutputFrames(). See PerformerInterface::copyTangentOutputFrames().
+    Result copyTangentOutputFrames (uint32_t lane, EndpointHandle, void* dest, uint32_t numFramesToCopy) const;
+
+    //==============================================================================
     /// The underlying performer that this helper object is wrapping.
     PerformerPtr performer;
 
@@ -409,6 +429,31 @@ inline bool Performer::restoreState (const std::vector<uint8_t>& state)
     if (size == 0 || state.size() != size) return false;
     performer->restoreState (state.data(), static_cast<uint32_t> (state.size()));
     return true;
+}
+
+inline uint32_t Performer::getTangentWidth() const
+{
+    return performer != nullptr ? performer->getTangentWidth() : 0;
+}
+
+inline Result Performer::clearTangents()
+{
+    return performer != nullptr ? performer->clearTangents() : Result::TangentsNotAvailable;
+}
+
+inline Result Performer::seedTangent (uint32_t lane, EndpointHandle endpoint, double value)
+{
+    return performer != nullptr ? performer->seedTangent (lane, endpoint, value) : Result::TangentsNotAvailable;
+}
+
+inline Result Performer::advanceWithTangents()
+{
+    return performer != nullptr ? performer->advanceWithTangents() : Result::TangentsNotAvailable;
+}
+
+inline Result Performer::copyTangentOutputFrames (uint32_t lane, EndpointHandle endpoint, void* dest, uint32_t numFramesToCopy) const
+{
+    return performer != nullptr ? performer->copyTangentOutputFrames (lane, endpoint, dest, numFramesToCopy) : Result::TangentsNotAvailable;
 }
 
 } // namespace cmaj

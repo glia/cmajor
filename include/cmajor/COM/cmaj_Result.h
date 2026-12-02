@@ -30,7 +30,11 @@ enum class Result : int32_t
     Ok = 0,
     InvalidEndpointHandle   = -1,
     InvalidBlockSize        = -2,
-    TypeIndexOutOfRange     = -3
+    TypeIndexOutOfRange     = -3,
+    /// The program was not linked with tangent lanes, or the back-end has none.
+    TangentsNotAvailable    = -4,
+    /// A tangent lane index that is >= the tangent width.
+    InvalidTangentLane      = -5
 };
 
 }

@@ -382,6 +382,80 @@ static void runHotSwapContinuityTests (choc::test::TestProgress& progress)
     }
 
     {
+        CHOC_TEST (ClientEventsKeepFlowingThroughHotSwapsUnderLoad)
+
+        // The audio thread posts a client event (output min/max levels, which
+        // is what the web UI's meters subscribe to) on every block while the
+        // message thread hot-swaps and drains the client event queue. A hot
+        // swap used to reset the queue under the audio thread's push, which
+        // could leave it in a state that `popAllAvailable` never leaves (see
+        // HotSwapKeepsPendingClientEvents, the deterministic red test for
+        // that bug). The race window is a few instructions wide, so this
+        // smoke test did not reproduce the hang in 3 runs before the fix; it
+        // guards that levels keep flowing through swaps, and a watchdog ends
+        // the process if draining ever hangs rather than freezing the run.
+        Patch patch;
+        initTestPatch (patch);
+
+        if (! loadConstant (patch, 1.0f))
+        {
+            CHOC_FAIL ("Failed to load patch");
+            return;
+        }
+
+        RecordingPatchView view (patch);
+        const auto out = EndpointID::create (std::string_view ("out"));
+
+        // Subscriptions belong to a renderer, so (like the web UI) subscribe
+        // again after every swap.
+        const auto subscribeToLevels = [&] { return patch.startEndpointData (view, out, "levels", 4, false); };
+        CHOC_EXPECT_TRUE (subscribeToLevels());
+
+        std::atomic<bool> stop { false }, swapsFinished { false };
+
+        std::thread watchdog ([&]
+        {
+            for (int i = 0; i < 6000 && ! swapsFinished; ++i)
+                std::this_thread::sleep_for (std::chrono::milliseconds (10));
+
+            if (! swapsFinished)
+            {
+                std::cerr << "FAILED: ClientEventsKeepFlowingThroughHotSwapsUnderLoad: the message thread hung "
+                             "draining the client event queue" << std::endl;
+                std::_Exit (1);
+            }
+        });
+
+        std::thread audioThread ([&]
+        {
+            std::array<float, 4> buffer {};
+            std::array<float*, 1> buffers { { buffer.data() } };
+
+            while (! stop)
+                patch.process (buffers.data(), 4, [] (auto&&...) {});
+        });
+
+        for (int i = 0; i < 60; ++i)
+        {
+            if (! loadConstant (patch, (i & 1) ? 1.0f : 0.5f))
+            {
+                CHOC_FAIL ("Rebuild failed");
+                break;
+            }
+
+            subscribeToLevels();
+            runMessageLoopUntil ([] { return false; }, 5);   // drain client events for 5 ms
+        }
+
+        swapsFinished = true;
+        stop = true;
+        audioThread.join();
+        watchdog.join();
+
+        CHOC_EXPECT_TRUE (view.countMessagesOfType ("levels") > 0);
+    }
+
+    {
         CHOC_TEST (JITCacheKeyNamesTheTargetItWasBuiltFor)
 
         // A universal binary shares one on-disk JIT cache between its x86_64
@@ -727,6 +801,47 @@ static void runHotSwapTests (choc::test::TestProgress& progress)
         CHOC_EXPECT_TRUE (patch.isPlayable());
 
         CHOC_EXPECT_TRUE (runMessageLoopUntil ([&] { return view.countMessagesOfType ("status") != 0; }));
+    }
+
+    {
+        // The client event queue belongs to the Patch and outlives renderers;
+        // a hot swap must not reset it. It used to (`ClientEventQueue::prepare`
+        // emptied the FIFO), which (a) dropped events still waiting for the
+        // message thread and (b) raced the old renderer's audio thread, which
+        // keeps pushing during a hot swap: a push in flight republished its
+        // old write position over the emptied buffer, leaving a zero header at
+        // offset 0, and `popAllAvailable` then spun on the message thread
+        // forever (Ableton Live beach-balled, 2026-10-16).
+        CHOC_TEST (HotSwapKeepsPendingClientEvents)
+
+        Patch patch;
+
+        if (! initAndLoadTestPatch (patch, gainPatchSource, 4, 4, 1, 1))
+        {
+            CHOC_FAIL ("Failed to load patch");
+            return;
+        }
+
+        auto gain = patch.findParameter (EndpointID::create (std::string_view ("gain")));
+
+        if (! gain)
+        {
+            CHOC_FAIL ("Expected to find parameter");
+            return;
+        }
+
+        RecordingPatchView view (patch);
+        view.clearMessages();
+
+        // Forced send at the parameter's current value: the swap's own value
+        // transfer sees no change and posts nothing, so the only param_value
+        // a view can receive is this one, queued before the swap.
+        CHOC_EXPECT_TRUE (gain->setValue (gain->currentValue, true, -1, 0));
+
+        patch.rebuild (true);
+        CHOC_EXPECT_TRUE (patch.isPlayable());
+
+        CHOC_EXPECT_TRUE (runMessageLoopUntil ([&] { return view.countMessagesOfType ("param_value") != 0; }, 2000));
     }
 
     {
