@@ -18,6 +18,11 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstring>
+#include <mutex>
+#include <vector>
+
 #include "../../choc/choc/text/choc_UTF8.h"
 #include "../../choc/choc/containers/choc_Value.h"
 
@@ -82,7 +87,17 @@ struct SourceFile
     choc::text::LineAndColumn getLineAndColumn (CodeLocation l) const
     {
         CMAJ_ASSERT (contains (l));
-        return choc::text::findLineAndColumn (getUTF8(), l.text);
+
+        if (l.text == nullptr)
+            return {};
+
+        // Counting from the start of the line and not from the start of the file: a
+        // program that asks for the location of each of its endpoints would otherwise
+        // read the whole file once per endpoint
+        auto line = lineIndex.findLineContaining (content, l.text.data());
+        auto result = choc::text::findLineAndColumn (choc::text::UTF8Pointer (line.start), l.text);
+        result.line += line.numLinesBefore;
+        return result;
     }
 
     /// For a location within this file, this returns the contents of the line
@@ -102,6 +117,59 @@ struct SourceFile
     SourceFileList& ownerList;
     std::string filename, content;
     bool isSystem = false;
+
+private:
+    //==============================================================================
+    /// The offsets at which the lines of a piece of text start. It is built the first
+    /// time a line is asked for, and again if the text is found at another address or
+    /// with another length (which is how a replaced `content` is recognised).
+    struct LineIndex
+    {
+        struct Line
+        {
+            const char* start;
+            size_t numLinesBefore;
+        };
+
+        Line findLineContaining (const std::string& text, const char* location) const
+        {
+            std::lock_guard<std::mutex> lock (mutex);
+
+            if (indexedText != text.data() || indexedLength != text.length())
+                rebuild (text);
+
+            auto offset = static_cast<size_t> (location - text.data());
+            auto nextLine = std::upper_bound (lineStarts.begin(), lineStarts.end(), offset);
+            auto line = static_cast<size_t> (std::distance (lineStarts.begin(), nextLine)) - 1;
+
+            return { text.data() + lineStarts[line], line };
+        }
+
+    private:
+        void rebuild (const std::string& text) const
+        {
+            lineStarts.clear();
+            lineStarts.push_back (0);
+
+            // choc::text::findLineAndColumn stops counting at a null character, so
+            // the lines are only looked for as far as the first one
+            auto length = std::min (text.length(), std::strlen (text.c_str()));
+
+            for (size_t i = 0; i < length; ++i)
+                if (text[i] == '\n')
+                    lineStarts.push_back (i + 1);
+
+            indexedText = text.data();
+            indexedLength = text.length();
+        }
+
+        mutable std::mutex mutex;
+        mutable std::vector<size_t> lineStarts;
+        mutable const char* indexedText = nullptr;
+        mutable size_t indexedLength = 0;
+    };
+
+    LineIndex lineIndex;
 };
 
 //==============================================================================
