@@ -16,6 +16,8 @@
 //  EXPRESSED OR IMPLIED, INCLUDING MERCHANTABILITY AND FITNESS FOR PURPOSE, ARE
 //  DISCLAIMED.
 
+#include <set>
+
 namespace cmaj
 {
 
@@ -69,6 +71,11 @@ struct GraphConnectivityModel
         choc::SmallVector<Source, 4> sources;
         bool isDirectlyConnectedToOutput = false, isIndirectlyConnnectedToOutput = false;
 
+        enum class VisitState { notVisited, beingVisited, done };
+        VisitState visitState = VisitState::notVisited;
+        bool hasOwnDelay = false, hasLongestDelayFromSource = false;
+        double ownDelay = 0, longestDelayFromSource = 0;
+
         AST::InterpolationTypeEnum::Enum inputInterpolationMode  = AST::InterpolationTypeEnum::Enum::none,
                                          outputInterpolationMode = AST::InterpolationTypeEnum::Enum::none;
 
@@ -90,7 +97,43 @@ struct GraphConnectivityModel
             return outputInterpolationMode;
         }
 
-        double getLongestDelayFromSource (std::vector<const Node*>& visited) const
+        /// The delay this node adds by itself. For a node that is a graph this means
+        /// working out that graph's own latency, so it is done once per node.
+        double getOwnDelay()
+        {
+            if (! hasOwnDelay)
+            {
+                ownDelay = node.getProcessorType()->getLatency() / node.getClockMultiplier();
+                hasOwnDelay = true;
+            }
+
+            return ownDelay;
+        }
+
+        /// The longest delay along any chain of connections that ends at this node,
+        /// for a graph with no feedback: each node's result is kept, so a node is
+        /// worked out once however many paths lead to it.
+        double getLongestDelayFromSource()
+        {
+            if (! hasLongestDelayFromSource)
+            {
+                double longest = 0;
+
+                for (auto& source : sources)
+                    if (source.node)
+                        longest = std::max (longest, source.node->getLongestDelayFromSource());
+
+                longestDelayFromSource = longest + getOwnDelay();
+                hasLongestDelayFromSource = true;
+            }
+
+            return longestDelayFromSource;
+        }
+
+        /// The same for a graph that has feedback, where the answer is the longest
+        /// route that passes no node twice and so depends on the route taken to get
+        /// here: every route is followed.
+        double getLongestDelayFromSourceOnAnyRoute (std::vector<const Node*>& visited)
         {
             if (std::find (visited.begin(), visited.end(), this) != visited.end())
                 return 0;
@@ -100,11 +143,31 @@ struct GraphConnectivityModel
 
             for (auto& source : sources)
                 if (source.node)
-                    longest = std::max (longest, source.node->getLongestDelayFromSource (visited));
+                    longest = std::max (longest, source.node->getLongestDelayFromSourceOnAnyRoute (visited));
 
             visited.pop_back();
 
-            return longest + node.getProcessorType()->getLatency() / node.getClockMultiplier();
+            return longest + getOwnDelay();
+        }
+
+        /// True if following the sources of this node leads back to a node that is
+        /// still being followed.
+        bool leadsBackToANodeBeingVisited()
+        {
+            if (visitState == VisitState::done)
+                return false;
+
+            if (visitState == VisitState::beingVisited)
+                return true;
+
+            visitState = VisitState::beingVisited;
+
+            for (auto& source : sources)
+                if (source.node && source.node->leadsBackToANodeBeingVisited())
+                    return true;
+
+            visitState = VisitState::done;
+            return false;
         }
 
         void setIndirectConnectionFlag()
@@ -217,16 +280,39 @@ struct GraphConnectivityModel
     {
         std::vector<VisitedNode> visited;
         visited.reserve (nodes.size());
+        VisitedNodeSet knownToHaveNoCycle;
 
         for (auto& node : nodes)
         {
-            followConnections ({}, node, {}, visited);
+            followConnections ({}, node, {}, visited, knownToHaveNoCycle);
             CMAJ_ASSERT (visited.empty());
         }
     }
 
+    /// The longest delay that the nodes add along any route to an output: the sum
+    /// of the latencies of the nodes on it, where a route passes no node twice.
     double calculateTotalDelay()
     {
+        // Only nodes that lead to an output can be on such a route. If none of
+        // them adds a delay then every route adds up to nothing, whatever shape
+        // the graph is (and most graphs are like this: few processors have a latency).
+        bool anyNodeAddsDelay = false;
+
+        for (auto& n : nodes)
+            if (n.isIndirectlyConnnectedToOutput && n.getOwnDelay() != 0)
+                anyNodeAddsDelay = true;
+
+        if (! anyNodeAddsDelay)
+            return 0;
+
+        // By the time a graph is being prepared for code generation its delayed
+        // connections are nodes like any other, so its feedback loops are in the model
+        bool hasFeedback = false;
+
+        for (auto& n : nodes)
+            if (n.isDirectlyConnectedToOutput && n.leadsBackToANodeBeingVisited())
+                hasFeedback = true;
+
         double longest = 0;
         std::vector<const Node*> visited;
 
@@ -235,7 +321,8 @@ struct GraphConnectivityModel
             if (n.isDirectlyConnectedToOutput)
             {
                 visited.clear();
-                longest = std::max (longest, n.getLongestDelayFromSource (visited));
+                longest = std::max (longest, hasFeedback ? n.getLongestDelayFromSourceOnAnyRoute (visited)
+                                                         : n.getLongestDelayFromSource());
             }
         }
 
@@ -270,7 +357,15 @@ private:
         {
             return node == other.node && element == other.element;
         }
+
+        bool operator< (const VisitedNode& other) const
+        {
+            return node != other.node ? std::less<const Node*>() (node, other.node)
+                                      : element < other.element;
+        }
     };
+
+    using VisitedNodeSet = std::set<VisitedNode>;
 
     static std::optional<int> getElementIndex (const AST::EndpointInstance& endpointInstance)
     {
@@ -300,10 +395,19 @@ private:
         return choc::text::joinStrings (names, " -> ");
     }
 
+    /// Follows the connections that lead to a node (or to one element of a node
+    /// array), throwing an error if they lead back to it. `visited` is the route
+    /// being followed; `knownToHaveNoCycle` holds everything whose sources have
+    /// already been followed to their ends, so that nothing is followed twice:
+    /// without it a graph is walked once per path through it.
     static void followConnections (ptr<const AST::Connection> connection, const Node& node,
-                                   std::optional<int> element, std::vector<VisitedNode>& visited)
+                                   std::optional<int> element, std::vector<VisitedNode>& visited,
+                                   VisitedNodeSet& knownToHaveNoCycle)
     {
         VisitedNode state { std::addressof (node), element };
+
+        if (knownToHaveNoCycle.find (state) != knownToHaveNoCycle.end())
+            return;
 
         auto existing = std::find (visited.begin(), visited.end(), state);
 
@@ -322,11 +426,12 @@ private:
                     continue;
 
                 followConnections (source.connection, *source.node,
-                                   getElementIndex (source.sourceEndpointInstance), visited);
+                                   getElementIndex (source.sourceEndpointInstance), visited, knownToHaveNoCycle);
             }
         }
 
         visited.pop_back();
+        knownToHaveNoCycle.insert (state);
     }
 
     static void applyInterpolationMode (Node& node, const AST::Connection& connection, bool isInput)

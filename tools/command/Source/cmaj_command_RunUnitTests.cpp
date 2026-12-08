@@ -30,6 +30,7 @@
 #include "unit_tests/cmaj_LocalFileCacheUnitTests.h"
 #include "unit_tests/cmaj_PerformerStateUnitTests.h"
 #include "unit_tests/cmaj_TangentUnitTests.h"
+#include "unit_tests/cmaj_FrontEndScalingUnitTests.h"
 
 //==============================================================================
 static void runAllTests (choc::test::TestProgress& progress, bool tangentsOnly)
@@ -50,6 +51,7 @@ static void runAllTests (choc::test::TestProgress& progress, bool tangentsOnly)
     cmaj::local_file_cache_tests::runUnitTests (progress);
     cmaj::performer_state_tests::runUnitTests (progress);
     cmaj::tangent_tests::runUnitTests (progress);
+    cmaj::front_end_scaling_tests::runUnitTests (progress);
     cmaj::runServerUnitTests (progress);
 }
 
