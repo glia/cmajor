@@ -24,8 +24,8 @@
 #undef CHOC_ASSERT
 #define CHOC_ASSERT(x) assert(x)
 
-#include "../../cmajor/include/cmajor/API/cmaj_Engine.h"
-#include "../../cmajor/include/cmajor/helpers/cmaj_PatchManifest.h"
+#include "cmajor/API/cmaj_Engine.h"
+#include "cmajor/helpers/cmaj_PatchManifest.h"
 
 //==============================================================================
 struct VirtualPatch
@@ -47,11 +47,21 @@ struct VirtualPatch
         files.push_back ({ std::string (path), std::string (content) });
     }
 
+    /// The options are a JSON object, or empty. "SIMD" is read by the Javascript
+    /// generator ("simd-only" or "disable" builds one WebAssembly module, anything
+    /// else builds both); "optimisationLevel" and "mainProcessor" are build settings.
     bool generate (const std::string& targetType, const std::string& options)
     {
+        buildLog = {};
+
         std::string manifestFile = findManifestFile();
 
         if (manifestFile.empty())
+            return false;
+
+        auto optionsObject = parseOptions (options);
+
+        if (! optionsObject.isObject())
             return false;
 
         cmaj::PatchManifest manifest;
@@ -70,17 +80,47 @@ struct VirtualPatch
                                                 [] {}))
             return false;
 
-        engine.setBuildSettings (engine.getBuildSettings()
-                                    .setMainProcessor (manifest.mainProcessor));
+        auto settings = engine.getBuildSettings().setMainProcessor (manifest.mainProcessor);
+
+        if (auto mainProcessor = optionsObject["mainProcessor"].toString(); ! mainProcessor.empty())
+            settings.setMainProcessor (mainProcessor);
+
+        if (optionsObject.hasObjectMember ("optimisationLevel"))
+            settings.setOptimisationLevel (optionsObject["optimisationLevel"].getWithDefault<int> (-1));
+
+        engine.setBuildSettings (settings);
 
         if (! engine.load (output.messages, program, manifest.createExternalResolverFunction(), {}))
+        {
+            buildLog = engine.getLastBuildLog();
             return false;
+        }
 
         preventMainProcessorEndpointsBeingRemoved();
 
-        output = engine.generateCode (targetType, options);
+        output = engine.generateCode (targetType, choc::json::toString (optionsObject, false));
+        buildLog = engine.getLastBuildLog();
 
         return ! output.generatedCode.empty();
+    }
+
+    /// Returns an object, or a void value after adding an error to the messages.
+    choc::value::Value parseOptions (const std::string& options)
+    {
+        if (choc::text::trim (options).empty())
+            return choc::value::createObject ({});
+
+        try
+        {
+            auto parsed = choc::json::parse (options);
+
+            if (parsed.isObject())
+                return parsed;
+        }
+        catch (const std::exception&) {}
+
+        output.messages.add (cmaj::DiagnosticMessage::createError ("The options for a build must be a JSON object", {}));
+        return {};
     }
 
     std::string findManifestFile()
@@ -164,6 +204,7 @@ struct VirtualPatch
     std::vector<File> files;
     std::vector<std::string> unresolvedPathsRequested;
     cmaj::Engine::CodeGenOutput output;
+    std::string buildLog;
     std::string returnedStringCache;
 };
 
@@ -188,6 +229,21 @@ extern "C" void EMSCRIPTEN_KEEPALIVE addFile (const char* filename, const char* 
 extern "C" bool EMSCRIPTEN_KEEPALIVE generate()
 {
     return patch.generate ("javascript", {});
+}
+
+/// As generate(), with options for the build as a JSON object, for example
+/// { "SIMD": "simd-only" } to build one WebAssembly module instead of two.
+/// See VirtualPatch::generate for the members that are read.
+extern "C" bool EMSCRIPTEN_KEEPALIVE generateWithOptions (const char* optionsJSON)
+{
+    return patch.generate ("javascript", optionsJSON != nullptr ? std::string (optionsJSON) : std::string());
+}
+
+/// What the last generate spent its time on: the engine's build log, which names
+/// the phases (load, compile, generate) and the time each took.
+extern "C" const char* EMSCRIPTEN_KEEPALIVE getBuildLog()
+{
+    return patch.buildLog.c_str();
 }
 
 extern "C" const char* EMSCRIPTEN_KEEPALIVE getUnresolvedResourceFiles()

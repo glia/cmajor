@@ -34,6 +34,20 @@ export default class CmajorCompiler
         this.CmajorVersion = "unknown";
         this.baseURL = "";
         this.sources = [];
+        this.buildOptions = null;
+        this.lastBuildLog = "";
+    }
+
+    /** Sets options for the build, or null for the defaults. By default the generated
+     *  class holds two WebAssembly modules, one that uses SIMD and one that does not,
+     *  and picks one when it is initialised; `{ SIMD: "simd-only" }` (or "disable")
+     *  builds just one of them, in about half the time. Other members that are read:
+     *  `optimisationLevel` (0 to 4) and `mainProcessor`.
+     *  @param {Object} options - an object that can be converted to JSON
+     */
+    setBuildOptions (options)
+    {
+        this.buildOptions = options;
     }
 
     /** Sets a base URL and the relative path from this to a the .cmajorpatch manifest file
@@ -159,7 +173,22 @@ export default class CmajorCompiler
                 module._free (contentPtr)
             }
 
-            if (! module._generate())
+            let succeeded;
+
+            if (this.buildOptions)
+            {
+                const optionsPtr = module.allocate (module.intArrayFromString (JSON.stringify (this.buildOptions)), module.ALLOC_NORMAL);
+                succeeded = module._generateWithOptions (optionsPtr);
+                module._free (optionsPtr);
+            }
+            else
+            {
+                succeeded = module._generate();
+            }
+
+            this.lastBuildLog = module.UTF8ToString (module._getBuildLog());
+
+            if (! succeeded)
             {
                 const missingFiles = module.UTF8ToString (module._getUnresolvedResourceFiles());
 
