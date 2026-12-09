@@ -151,6 +151,10 @@ void generateFromPatch (choc::ArgumentList& args,
         optionsJSON = choc::json::toString (options, false);
     }
 
+    // The Javascript generator reads the engine's options (--simd-only, --no-simd)
+    if (targetType == "javascript")
+        optionsJSON = choc::json::toString (engineOptions, false);
+
     writeToFolderOrConsole (outputFile, generateCodeAndCheckResult (patch, loadParams, targetType, optionsJSON).generatedCode);
 }
 

@@ -354,15 +354,23 @@ struct EngineBase  : public choc::com::ObjectWithAtomicRefCount<EngineInterface,
             if (choc::text::startsWith (type, "javascript") || type == "wast")
                 engineSupportsIntrinsic = [] (AST::Intrinsic::Type) -> bool { return false; };
 
-            cmaj::transformations::prepareForCodeGen (*program,
-                                                      buildSettings,
-                                                      useForwardBranch,
-                                                      true, // dynamic rate + session ID
-                                                      true,
-                                                      true,
-                                                      engineSupportsIntrinsic,
-                                                      latency,
-                                                      [this] (const EndpointID& e) { return isEndpointActive (e); });
+            {
+                auto pc = compilePerformanceTimes.getCounter ("compile");
+
+                cmaj::transformations::prepareForCodeGen (*program,
+                                                          buildSettings,
+                                                          useForwardBranch,
+                                                          true, // dynamic rate + session ID
+                                                          true,
+                                                          true,
+                                                          engineSupportsIntrinsic,
+                                                          latency,
+                                                          [this] (const EndpointID& e) { return isEndpointActive (e); });
+            }
+
+            // The rest is the target's own work: the build log (getLastBuildLog)
+            // then accounts for a generate as it does for a link.
+            auto pc = compilePerformanceTimes.getCounter ("generate");
 
             bool outputTypeKnown = false;
             auto optionsString = optionsJSON != nullptr ? std::string_view (optionsJSON) : std::string_view();
